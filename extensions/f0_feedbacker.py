@@ -15,8 +15,8 @@ import utaupy
 FRAME_PERIOD = 5  # ms
 # 極値の間の音高差がこれより小さいときは変曲点を追加しない [10cent]
 INFLECTION_MIN_HEIGHT = 1.0
-# ピッチ点の音高を丸める単位 [10cent]。5 = 四分音 (50cent)
-PITCH_UNIT = 5
+# ピッチ点の音高(PBY)を丸める単位 [cent]。50 = 四分音
+PBY_UNIT_CENT = 50
 # ピッチ点どうしの最小間隔 [ms]
 MIN_INTERVAL = 15
 # ノートの継ぎ目の前後で、元のf0からのずれをならす範囲 [ms]
@@ -92,7 +92,7 @@ def find_inflections(values, extrema) -> list:
 
 
 def snap_inflections(values, extrema, inflections) -> list:
-    """変曲点を、近くで音高が PITCH_UNIT の倍数になる位置にずらす。
+    """変曲点を、近くで音高が PBY_UNIT_CENT の倍数になる位置にずらす。
 
     高さだけを丸めると曲線がゆがむので、時刻のほうを動かす。
     小数のインデックスと音高の組のリストを返す。
@@ -115,8 +115,8 @@ def snap_inflections(values, extrema, inflections) -> list:
 
 
 def round_pitch(value) -> float:
-    """音高を PITCH_UNIT の倍数に丸める。"""
-    return round(float(value) / PITCH_UNIT) * PITCH_UNIT
+    """音高[10cent]を PBY_UNIT_CENT の倍数に丸める。"""
+    return round(float(value) * 10 / PBY_UNIT_CENT) * PBY_UNIT_CENT / 10
 
 
 def s_curve(x):

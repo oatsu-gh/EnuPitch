@@ -137,7 +137,7 @@ def test_feedback_format(feedback):
             continue
         assert len(note.pbw) == len(note.pby) == len(note.pbm)
         assert min(note.pbw) >= 0
-        assert all(y % fb.PITCH_UNIT == 0 for y in note.pby + [note.pbs[1]])
+        assert all(y * 10 % fb.PBY_UNIT_CENT == 0 for y in note.pby + [note.pbs[1]])
         assert note.pby[-1] == 0
         # UTAUは時刻が負でないPBSの高さを無視する
         assert -previous.length_ms <= note.pbs[0] <= 0
