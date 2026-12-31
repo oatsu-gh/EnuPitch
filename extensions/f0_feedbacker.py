@@ -1,225 +1,191 @@
 #!/usr/bin/env python3
-# Copyright (c) 2022 oatsu
+# Copyright (c) 2022-2026 oatsu
 """
 ENUNUで合成したf0をUTAUのピッチ曲線としてフィードバックする。
+
+UTAUのGUI上に表示できるピッチ点の密度には限界があるため、
+f0の極値・変曲点・ノート境界だけをピッチ点として残し、
+点と点の間は、元のf0に最も近くなる形状(PBM)の曲線でつなぐ。
 """
 from argparse import ArgumentParser
-from math import log2
 
 import numpy as np
 import utaupy
-from scipy.signal import argrelmax, argrelmin
 
 FRAME_PERIOD = 5  # ms
-F0_FLOOR = 32
+# 極値の間の音高差がこれより小さいときは変曲点を追加しない [10cent]
+INFLECTION_MIN_HEIGHT = 1.0
+# ピッチ点どうしの最小間隔 [ms]
+MIN_INTERVAL = 10
+
+# UTAUのピッチ曲線の形状。x, y ともに 0 から 1 に規格化したもの。
+PITCH_SHAPES = {
+    '': lambda x: (1 - np.cos(np.pi * x)) / 2,  # S字: 両端がなだらか
+    'j': lambda x: 1 - np.cos(np.pi * x / 2),   # J字: 始点がなだらかで終点が急
+    'r': lambda x: np.sin(np.pi * x / 2),       # R字: 始点が急で終点がなだらか
+    's': lambda x: x,                           # 直線
+}
 
 
 def load_f0(path_f0, frame_period=FRAME_PERIOD):
-    """f0のファイルを読み取って、周波数と時刻(ms)の一覧を返す。
+    """f0のファイルを読み取って、音高[10cent]と時刻[ms]の一覧を返す。
+
+    音高はA4を0とする。無声(f0<=0)の部分は前後から補間する。
     """
-    with open(path_f0, 'r', encoding='utf-8') as f:
-        freq_list = list(map(float, f.read().splitlines()))
-    time_list = [i*frame_period for i in range(len(freq_list))]
-    return freq_list, time_list
+    f0 = np.loadtxt(path_f0, dtype=np.float64, ndmin=1)
+    times = np.arange(len(f0)) * float(frame_period)
+    voiced = np.isfinite(f0) & (f0 > 0)
+    if not np.any(voiced):
+        raise ValueError('f0がすべて無声なので、ピッチを書き込めません。')
+    pitch = np.interp(times, times[voiced], 120 * np.log2(f0[voiced] / 440))
+    return pitch, times
 
 
-def distribute_f0(freq_list, time_list, ust):
-    """周波数とその時刻の情報をノートごとに分割する。
+def find_extrema(values) -> list:
+    """極大値と極小値のインデックスを返す。同じ値が続くときは中央を返す。"""
+    delta = np.sign(np.diff(values))
+    moving = np.flatnonzero(delta)
+    return [int((i + 1 + j) // 2) for i, j in zip(moving[:-1], moving[1:])
+            if delta[i] != delta[j]]
+
+
+def find_inflections(values, extrema) -> list:
+    """隣り合う極値の間にある変曲点のインデックスを返す。
+
+    音高差の小さい区間の変曲点は、聴感上も表示上も意味がないので無視する。
     """
-    # 要素数が一致していることを確認しておく。
-    assert len(freq_list) == len(time_list)
-    len_f0 = len(freq_list)
-
-    # ループ時にノートの終了時刻を記憶するための変数
-    t_note_end = 0
-    # ループ時にf0のインデックスを記憶するための変数
-    idx_f0 = 0
-    # 各ノートごとに分割されたf0とその時刻を保持するためのリスト。
-    f0_freq_for_each_note = []
-    f0_time_for_each_note = []
-
-    # ノートごとにループする。
-    # 最後のf0点が使用されない可能性があることに注意。
-    for note in ust.notes:
-        t_note_end += note.length_ms
-        temp_f0_freq = []
-        temp_f0_time = []
-        # f0の時刻を前から順番に調べて、ノート内だったら一時リストに追加
-        while time_list[idx_f0] < t_note_end and idx_f0 < len_f0:
-            temp_f0_freq.append(freq_list[idx_f0])
-            temp_f0_time.append(time_list[idx_f0])
-            idx_f0 += 1
-            # 最後の点を処理したらループを抜ける
-            if idx_f0 == len_f0:
-                break
-        # 最後の点を次のノートにも重複して追加するために、インデックスを一つ下げる
-        idx_f0 -= 1
-        # 現在のノートに対するf0とその時刻のリストを、全体のリストに追加
-        f0_freq_for_each_note.append(temp_f0_freq)
-        f0_time_for_each_note.append(temp_f0_time)
-
-    return f0_freq_for_each_note, f0_time_for_each_note
+    if len(values) < 5:
+        return []
+    # フレーム単位の細かいギザギザを変曲点とみなさないように軽くならす
+    padded = np.pad(values, 2, mode='reflect', reflect_type='odd')
+    smooth = np.convolve(padded, np.array([1, 4, 6, 4, 1]) / 16, mode='valid')
+    slope = np.gradient(smooth)
+    # 傾きの極値が変曲点
+    candidates = np.array(find_extrema(slope), dtype=int)
+    result = []
+    edges = [0] + list(extrema) + [len(values) - 1]
+    for start, end in zip(edges[:-1], edges[1:]):
+        if abs(values[end] - values[start]) < INFLECTION_MIN_HEIGHT:
+            continue
+        inside = candidates[(candidates > start) & (candidates < end)]
+        # 音高差のほとんどない隣どうしの変曲点は、傾きが急なほうだけ残す
+        kept = []
+        for i in inside:
+            if kept and abs(values[i] - values[kept[-1]]) < INFLECTION_MIN_HEIGHT:
+                if abs(slope[i]) > abs(slope[kept[-1]]):
+                    kept[-1] = i
+            else:
+                kept.append(i)
+        result += [int(i) for i in kept]
+    return result
 
 
-def reduce_f0_points_for_a_note(f0_list, time_list):
-    """ノート内のf0点を削減する。
+def select_points(times, extrema, inflections, start, end) -> list:
+    """ノート内[ms]のピッチ点の時刻を選ぶ。両端の時刻は必ず含む。
 
-    UTAUのGUI上に表示できるピッチ密度には限界があるため、
-    各ノートの以下のピッチ点になるものだけ残す。
-    - ノート内で最初の点
-    - ノート内で最後の点
-    - 極大値と極小値と変曲点
+    間隔が狭すぎる点は、変曲点よりも極値を優先して残す。
     """
-    # 点数が一致することを確認しておく
-    assert len(f0_list) == len(time_list)
-
-    # 1階微分
-    delta_f0_freq = [0]  # 最初の点は勾配を計算できないので0
-    delta_f0_freq += [
-        next_freq - prev_freq for next_freq, prev_freq
-        in zip(f0_list[:-1], f0_list[1:])
-    ]
-    delta_f0_freq += [0]  # 最後の点も勾配を計算できないので0
-
-    # 極値のindexを取り出す
-    extremum_f0_indices = \
-        list(argrelmax(np.array(f0_list))[0]) + \
-        list(argrelmin(np.array(f0_list))[0])
-    # 最初と最後と極値のindex (残すf0点のみ)
-    reduced_f0_indices = [0] + extremum_f0_indices + [len(f0_list) - 1]
-
-    # 重複する要素を削除
-    reduced_f0_indices = list(set(reduced_f0_indices))
-    # 順番がめちゃくちゃなので並べなおす
-    reduced_f0_indices.sort()
-
-    # 残したいf0の周波数
-    l_reduced_f0_freq = [f0_list[i] for i in reduced_f0_indices]
-    # 残したいf0の時刻
-    l_reduced_f0_time = [time_list[i] for i in reduced_f0_indices]
-
-    return l_reduced_f0_freq, l_reduced_f0_time
+    points = [start, end]
+    for indices in (extrema, inflections):
+        for i in indices:
+            if all(abs(times[i] - t) >= MIN_INTERVAL for t in points) \
+                    and start < times[i] < end:
+                points.append(float(times[i]))
+    return sorted(points)
 
 
-def notenum2hz(notenum: int, concert_pitch=440) -> float:
-    """UTAUの音階番号を周波数に変換する
+def choose_shape(pitch, times, start, end) -> str:
+    """2点間をつなぐ曲線の形状のうち、元の音高に最も近いものを返す。"""
+    y_start, y_end = np.interp([start, end], times, pitch)
+    x = np.arange(start, end, 1.0)
+    if len(x) < 2:
+        return ''
+    target = np.interp(x, times, pitch)
+    x = (x - start) / (end - start)
+    errors = {
+        shape: float(np.sum((y_start + (y_end - y_start) * func(x) - target) ** 2))
+        for shape, func in PITCH_SHAPES.items()}
+    return min(errors, key=errors.get)
+
+
+def is_rest(note) -> bool:
+    """休符かどうか"""
+    return 'R' in note.lyric or note.lyric.strip(' 　') in ('', '-')
+
+
+def clear_pitch(note):
+    """休符のピッチをなくす。"""
+    note['PBS'] = '0;0'
+    note['PBW'] = '40'
+    note['PBY'] = '0'
+    note['PBM'] = ''
+
+
+def repair_pitch_fall(points, height, shapes, extremum_times):
+    """休符の直前で音程が下がるのを直す。(リストを直接書き換える)
+
+    最後の点が0を下回らないようにする。
+    最後の極値から下がり続けて終わるときは、下がる途中の変曲点も取り除く。
     """
-    return concert_pitch * (2 ** ((notenum - 69) / 12))
+    if height[-1] >= 0:
+        return
+    falling = height[-1] < height[-2]
+    height[-1] = 0
+    while falling and len(points) > 2 and points[-2] not in extremum_times:
+        del points[-2], height[-2], shapes[-1]
+        # 元のf0とは違う動きになるのでS字でつなぐ
+        shapes[-1] = ''
 
 
-def hz2cent(freq: float, notenum: int):
-    """f0の周波数をUST用のPBY用の数値に変換する
+def write_pitch(ust, pitch, times):
+    """ノートごとにピッチ点を登録する。
+
+    ノートの開始時刻から終了時刻までを、そのノートのピッチ点で表す。
+    時刻はすべて曲の先頭からの累積で計算してからノート先頭基準に直すので、
+    整数に丸めた誤差が後ろのノートに累積することはない。
     """
-    base_hz = notenum2hz(notenum)
-    if freq == 0:
-        cent = 0
-    else:
-        cent = 120.0 * (log2(freq) - log2(base_hz))
-    return cent
+    extrema = find_extrema(pitch)
+    inflections = find_inflections(pitch, extrema)
+    extremum_times = {float(times[i]) for i in extrema}
 
-
-def note_times_ms(ust):
-    """ノートの開始時刻(ms)と終了時刻(ms)のリストを返す。
-    [[start, end], ...]
-    """
-    t_start = 0  # ノート開始時刻
-    t_end = 0   # ノート終了時刻
-    l_start_end = []  # 開始時刻と終了時刻のリスト
-
-    # 各ノートの長さから、開始時刻と終了時刻を計算する
-    for note in ust.notes:
-        t_end += note.length_ms
-        l_start_end.append([t_start, t_end])
-
-    # リストを返す
-    return l_start_end
-
-
-def repair_pitch_fall_near_restnote(ust):
-    """休符前で音程が低くなるのを直す。
-    休符直前のノートの最後のピッチ点のPBYと、
-    休符の最初のピッチ点のPBYを0にする。
-    また、休符のピッチをなくす。
-    """
-    for note_now, note_next in zip(ust.notes[:-1], ust.notes[1:]):
-        if 'R' in note_next.lyric:
-            note_now.pby = \
-                note_now.pby[:-2] + [max(0, note_now.pby[-2]), 0]
-            note_next.pby = \
-                [max(0, note_next.pby[0])] + note_next.pby[1:]
-        if 'R' in note_now.lyric:
-            note_now['PBS'] = "0;0"
-            note_now['PBY'] = "0"
-            note_now['PBW'] = "40"
+    end = 0.0
+    rests = [is_rest(note) for note in ust.notes]
+    for i, note in enumerate(ust.notes):
+        start, end = end, end + note.length_ms
+        if rests[i]:
+            clear_pitch(note)
+            continue
+        points = select_points(times, extrema, inflections, start, end)
+        # UTAUの音階番号69がA4
+        height = [float(y) - 10 * (note.notenum - 69)
+                  for y in np.interp(points, times, pitch)]
+        shapes = [choose_shape(pitch, times, t0, t1)
+                  for t0, t1 in zip(points[:-1], points[1:])]
+        if i + 1 < len(rests) and rests[i + 1]:
+            repair_pitch_fall(points, height, shapes, extremum_times)
+        offsets = [round(t - start) for t in points]
+        # UTAUの最初のピッチ点は直前のノートの音高、最後のピッチ点は 0 に固定されるので、
+        # 幅0の区間を両端に足して、ノート両端の音高を自由に決められるようにする。
+        note.pbs = [0, 0]
+        note.pbw = [0] + [t1 - t0 for t0, t1 in zip(offsets[:-1], offsets[1:])] + [0]
+        note.pby = height + [0]
+        note.pbm = [''] + shapes + ['']
 
 
 def main(path_f0, path_plugin):
-    """Test
+    """f0をUTAUのピッチに変換して、プラグイン用一時ファイルを上書きする。
     """
-    # USTファイルを読み取る
-    # path_ust = input('USTファイルを指定してください: ').strip('"')
-    # ust = utaupy.ust.load(path_ust)
     ust = utaupy.utauplugin.load(path_plugin)
-
-    # f0ファイルを読み取る
-    # path_f0 = input('f0ファイルを指定してください: ').strip('"')
-    freq_list, time_list = load_f0(path_f0)
-
-    # ノートごとになるようにf0を分割して2次元リストにする
-    print('ピッチ点をノートごとに分割します。')
-    freq_list_2d, time_list_2d = distribute_f0(freq_list, time_list, ust)
-
-    # 削減後のリストとか
-    reduced_freq_list_2d = []
-    reduced_time_list_2d = []
-
-    # 各ノートのf0点を削減する
-    print('ピッチ点を削減します。')
-    for freq_list_for_a_note, time_list_for_a_note in zip(freq_list_2d, time_list_2d):
-        l_freq, l_time = reduce_f0_points_for_a_note(
-            freq_list_for_a_note, time_list_for_a_note
-        )
-        reduced_freq_list_2d.append(l_freq)
-        reduced_time_list_2d.append(l_time)
-
-    # 各ノートのピッチ点を登録する
-    assert len(ust.notes) == len(
-        reduced_freq_list_2d) == len(reduced_time_list_2d)
-    print('各ノートにPBYとPBWとPBMを登録します。')
-    for note, l_freq, l_time in zip(ust.notes, reduced_freq_list_2d, reduced_time_list_2d):
-        notenum = note.notenum
-        # PBSを仮登録
-        note.pbs = [0, 0]
-        # 相対音高(cent)を計算してPBYを登録
-        note.pby = [hz2cent(freq, notenum) for freq in l_freq] + [0]
-        # 時刻を計算してPBWを登録
-        note.pbw = [0] + [t_next - t_now for t_now, t_next
-                          in zip(l_time[:-1], l_time[1:])] + [0]
-        # 全てS字で登録
-        note.pbm = [''] * (len(l_freq) + 1)
-
-    # PBSを計算して適切に登録しなおす
-    print('各ノートにPBYとPBWとPBMを登録します。')
-    for note, note_prev in zip(ust.notes[1:], ust.notes[:-1]):
-        # 直前のノートのピッチ点が終わる時刻と 直前のノートが終わる時刻の差が
-        # 今のノートのPBS
-        offset = (note_prev.pbs[0] + sum(note_prev.pbw)) - note_prev.length_ms
-        note.pbs = [offset, 0]
-
-    # 休符前で音程が下がるのを修正
-    repair_pitch_fall_near_restnote(ust)
-
-    # ファイル出力
+    pitch, times = load_f0(path_f0)
+    print('各ノートにピッチ点を登録します。')
+    write_pitch(ust, pitch, times)
     print('TMPファイルを上書きします。')
-    # path_ust_out = path_ust.replace('.ust', '_out.ust')
-    # ust.setting['Mode2'] = True
-    # ust.write(path_ust_out)
     ust.write(path_plugin)
     print('完了しました。')
 
 
 if __name__ == '__main__':
-    print('f0_feedbacker.py (2024-09-27) ---------------------------')
+    print('f0_feedbacker.py (2026-12-31) ---------------------------')
     parser = ArgumentParser()
     parser.add_argument('--f0', help='f0.csvのパス')
     parser.add_argument('--feedback', help='UTAUにフィードバックするために上書きするtmpファイル')

@@ -11,8 +11,10 @@ from os import makedirs
 from os.path import basename, dirname, exists, isdir, join, splitext
 from typing import List
 
-KEEP_LATEST_PACKAGES = ['pip', 'setuptools',
-                        'wheel', 'utaupy', 'light-the-torch']
+KEEP_LATEST_PACKAGES = ['pip', 'setuptools', 'wheel', 'utaupy']
+# 推論をONNXで行うようになったので不要になったもの
+UNUSED_PACKAGES = ['torch', 'torchaudio', 'torchvision', 'light-the-torch']
+ONNX_FILES = ['timelag_model.onnx', 'duration_model.onnx', 'lf0_model.onnx']
 REMOVE_LIST = ['__pycache__', '.mypy']
 PYTHON_DIR = 'python-3.12.7-embed-amd64'
 
@@ -26,13 +28,33 @@ def pip_install_upgrade(python_exe: str, packages: List[str]):
     subprocess.run(args, check=True)
 
 
-def pip_uninstall_torch(python_exe: str):
+def pip_install_requirements(python_exe: str):
     """
-    配布前にtorchをアンインストールしておく
+    requirements.txt に書いてあるパッケージをインストールする
     """
-    args = [python_exe, '-m', 'pip', 'uninstall',
-            'torch', 'torchaudio', 'torchvision']
+    args = [python_exe, '-m', 'pip', 'install',
+            '--no-warn-script-location', '-r', 'requirements.txt']
     subprocess.run(args, check=True)
+
+
+def pip_uninstall(python_exe: str, packages: List[str]):
+    """
+    不要なパッケージをアンインストールしておく
+    """
+    args = [python_exe, '-m', 'pip', 'uninstall', '-y'] + packages
+    subprocess.run(args, check=True)
+
+
+def check_onnx_models():
+    """
+    モデルがONNXに変換済みであることを確認する
+    """
+    for config in glob(join('model', '*', 'acoustic_model.yaml')):
+        for name in ONNX_FILES:
+            path = join(dirname(config), name)
+            if not exists(path):
+                raise FileNotFoundError(
+                    f'{path} がありません。convert_model_to_onnx.py を実行してください。')
 
 
 def remove_cache_files(path_dir, remove_list):
@@ -113,6 +135,7 @@ def main():
     """
     version = input('EnuPitchのバージョンを入力してください。\n>>> ').lstrip('v')
     assert '.' in version
+    check_onnx_models()
 
     # 既存フォルダを削除する
     old_dir = join('_release', f'EnuPitch-{version}')
@@ -136,11 +159,12 @@ def main():
     python_exe = join(python_dir, 'python.exe')
     print(f'Upgrading packages of {python_dir} (this may take some minutes)')
     pip_install_upgrade(python_exe, KEEP_LATEST_PACKAGES)
+    pip_install_requirements(python_exe)
     print()
 
-    # torch をアンインストールする
-    print('Uninstalling torch')
-    pip_uninstall_torch(python_exe)
+    # torch などをアンインストールする
+    print('Uninstalling unused packages')
+    pip_uninstall(python_exe, UNUSED_PACKAGES)
     print()
 
     # Pythonの実行ファイルをコピーする
@@ -150,22 +174,13 @@ def main():
     # フォルダとかスクリプトをコピーする
     print('Copying scripts and models')
     shutil.copy2('enupitch.py', join(enupitch_release_dir))
-    shutil.copy2('install_torch.py', join(enupitch_release_dir))
 
     # 拡張機能とかライブラリのフォルダをコピーする
-    l = [
-        'enulib',
-        'extensions',
-        'model',
-        'nnsvs-master',
-        'HN-UnifiedSourceFilterGAN-nnsvs',
-        'ParallelWaveGAN-nnsvs',
-        'SiFiGAN-nnsvs'
-    ]
-    for p in l:
+    # (*.pth は ONNX に変換済みなので配布しない)
+    for p in ['enulib', 'extensions', 'model']:
         p_tgt = join(enupitch_release_dir, p)
         print(f'Copying {p} -> {p_tgt}')
-        shutil.copytree(p, p_tgt)
+        shutil.copytree(p, p_tgt, ignore=shutil.ignore_patterns('*.pth'))
 
     # キャッシュファイルを削除する
     print('Removing cache')

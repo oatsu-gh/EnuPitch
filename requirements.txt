@@ -1,16 +1,11 @@
-numpy<2
 colored_traceback
-cython
 flet
-h5py
-hydra-core
 jaconv
-librosa
-light-the-torch
-utaupy
-pyworld
-# parallel_wavegan
-pyloudnorm
-pyyaml
+# onnxruntime が必要とする Visual C++ ランタイム (MSVCP140.dll など) を同梱するため
+msvc-runtime; sys_platform == "win32"
 nnmnkwii
-# nnsvs
+numpy<2
+onnxruntime
+pyyaml
+scipy
+utaupy

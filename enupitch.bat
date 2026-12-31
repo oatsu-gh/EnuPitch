@@ -1,5 +1,5 @@
 @echo off
 
-python-3.8.10-embed-amd64\python.exe EnuPitch.py %*
+python-3.12.7-embed-amd64\python.exe enupitch.py %*
 
 PAUSE

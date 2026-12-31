@@ -1,0 +1,15 @@
+# convert_model_to_onnx.py (開発者用) に必要なもの。EnuPitch の実行には不要。
+# NNSVS は https://github.com/oatsu-gh/nnsvs を nnsvs-master フォルダに置いておく。
+cython
+h5py
+hydra-core
+nnmnkwii
+numpy
+onnx
+onnxscript
+pysptk
+pyworld
+pyyaml
+scipy
+setuptools<81
+torch

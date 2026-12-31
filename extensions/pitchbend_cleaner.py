@@ -28,7 +28,7 @@ def reduce_pitch_points(plugin):
         # 削減しようがない場合はSkip
         if len(note.pby) <= 2:
             continue
-        assert len('PBY') == len('PBW') == len('PBM')
+        assert len(note.pby) == len(note.pbw) == len(note.pbm)
 
         # ピッチ点を削減する
         temp_pby = [note.pby[0]]
