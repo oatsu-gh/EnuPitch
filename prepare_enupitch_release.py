@@ -31,7 +31,7 @@ from tempfile import TemporaryDirectory
 
 # 同梱するPython。更新するときは SHA256 も書き換える。
 PYTHON_VERSION = '3.14.11'
-PYTHON_EMBED_SHA256 = ''
+PYTHON_EMBED_SHA256 = '52b9775fe08eb7344068fb2ea161482cd78fdccbbe921603271cd60aaaec5964'
 PYTHON_EMBED_URL = 'https://www.python.org/ftp/python/{0}/python-{0}-embed-amd64.zip'
 
 ONNX_FILES = ['timelag_model.onnx', 'duration_model.onnx', 'lf0_model.onnx']

@@ -1,6 +1,6 @@
 @echo off
 
-rem 開発用。配布物の enupitch.bat は prepare_enupitch_release.py が作る。
+rem For development. prepare_enupitch_release.py creates another enupitch.bat for distribution.
 uv run --frozen enupitch.py %*
 
 PAUSE
