@@ -6,6 +6,9 @@ ENUNUで合成したf0をUTAUのピッチ曲線としてフィードバックす
 UTAUのGUI上に表示できるピッチ点の密度には限界があるため、
 f0の極値・変曲点・ノートの継ぎ目だけをピッチ点として残し、
 点と点の間は、元のf0に最も近くなる形状(PBM)の曲線でつなぐ。
+
+f0の周期的な揺れは、UTAUのビブラート(VBR)で再現する。
+ピッチ点は、ビブラートを差し引いたなだらかな曲線だけを表す。
 """
 from argparse import ArgumentParser
 
@@ -28,6 +31,35 @@ EARLINESS_COST = 0.02
 MIN_TRANSITION_MS = 50
 # 休符のあとのノートで、ピッチ曲線を何ms手前から書き始めるか
 LEAD_MS = 50
+
+# ---- ビブラート ----
+# ビブラートとみなす揺れの周期 [ms]。125ms = 8Hz, 250ms = 4Hz
+VIBRATO_MIN_PERIOD = 125
+VIBRATO_MAX_PERIOD = 250
+# 揺れの山と谷の間隔は一定ではないので、半周期ごとの長さにはこの割合までのずれを許す
+VIBRATO_PERIOD_TOLERANCE = 0.3
+# 揺れが何周期以上続いたらビブラートとみなすか
+VIBRATO_MIN_CYCLES = 2
+# ビブラートとみなす深さ(片側の振幅) [cent]。UTAUで指定できるのは 5 から 200
+VIBRATO_MIN_DEPTH = 10
+VIBRATO_MAX_DEPTH = 200
+# 揺れの大きさが、ほかの山や谷の何倍を超えたら、ビブラートの端とはみなさないか
+# (ノートの最初のしゃくりや、次のノートへの移動を、ビブラートに含めないため)
+VIBRATO_MAX_SWING_RATIO = 1.8
+# 入と出の最短の長さ。周期に対する割合。
+# 0にすると、ビブラートの始まりと終わりで音高が不連続に跳ぶことがある。
+VIBRATO_MIN_FADE = 0.25
+# 揺れのうち、VBRで再現できずに残る割合(二乗和)がこれを超えるなら、ビブラートにしない
+VIBRATO_MAX_RESIDUAL = 0.5
+# ピッチ点だけで表すときに比べて、元のf0との誤差(RMS)がこれより大きく増えるなら、
+# ビブラートにしない [cent]
+VIBRATO_MAX_WORSENING = 3
+# 揺れの中心とノートの高さの差がこれ以下なら、VBRの「高さ」で表す [cent]
+# これより大きな差はピッチ点で表す。
+VIBRATO_MAX_OFFSET = PBY_UNIT_CENT / 2
+# ビブラートのないノートに書く値。
+# プラグインからは、VBRの行を省いたり値を空にしたりしても、元のビブラートが消えない。
+NO_VIBRATO = '0,180,0,0,0,0,0,0'
 
 # UTAUのピッチ曲線の形状。x, y ともに 0 から 1 に規格化したもの。
 PITCH_SHAPES = {
@@ -204,6 +236,195 @@ def select_points(first, last, candidates) -> list:
                     and points[i - 1][1] == p[1] == points[i + 1][1])]
 
 
+def utau_vibrato(t, length, vbr):
+    """UTAU 0.4.19 がビブラートとして音高に足す量[10cent]を返す。(実測による)
+
+    t: ノートの先頭を0とする時刻[ms] (先行発声は関係しない)
+    length: ノートの長さ[ms]
+    vbr: 長さ[%], 周期[ms], 深さ[cent], 入[%], 出[%], 位相[%], 高さ[%]
+
+    ビブラートがかかるのは、ノートの終わりから 長さ% ぶんだけ。
+    入と出は、ビブラートの長さに対する割合で、振幅が直線的に変化する。
+    高さは、深さに対する割合で揺れの中心をずらす。これにも入と出がかかる。
+    """
+    ratio, period, depth, fade_in, fade_out, phase, height = vbr[:7]
+    t = np.asarray(t, dtype=float)
+    span = length * ratio / 100
+    if span <= 0 or period <= 0:
+        return np.zeros(len(t))
+    tau = t - (length - span)
+    wave = np.sin(2 * np.pi * (tau / period - phase / 100)) + height / 100
+    return depth / 10 * wave * vibrato_fade(tau, span, fade_in, fade_out)
+
+
+def vibrato_fade(tau, span, fade_in, fade_out):
+    """ビブラートの振幅の変化。tau はビブラートの開始を0とする時刻[ms]"""
+    t_in, t_out = span * fade_in / 100, span * fade_out / 100
+    fade = np.ones(len(tau))
+    rising = tau < t_in
+    falling = ~rising & (tau > span - t_out)
+    fade[rising] = tau[rising] / max(t_in, 1e-9)
+    fade[falling] = (span - tau[falling]) / max(t_out, 1e-9)
+    fade[(tau < 0) | (tau >= span)] = 0
+    return fade
+
+
+def significant_extrema(values, min_swing) -> list:
+    """極値のうち、隣との音高差が min_swing 以上あるものだけを返す。"""
+    extrema = find_extrema(values)
+    while len(extrema) >= 2:
+        swings = np.abs(np.diff(values[extrema]))
+        k = int(np.argmin(swings))
+        if swings[k] >= min_swing:
+            break
+        # 山と谷が交互に並ぶように、小さな山と谷を組で取り除く
+        del extrema[k:k + 2]
+    return extrema
+
+
+def find_oscillation(times, values):
+    """周期的な揺れを探す。
+
+    揺れの成分(揺れていないところは0)、その信頼度(0か1)、
+    最も長く続く揺れの (開始時刻, 終了時刻, 周期) を返す。揺れがなければ None を返す。
+    """
+    if len(values) < 5:
+        return None
+    padded = np.pad(values, 2, mode='edge')
+    smooth = np.convolve(padded, np.array([1, 4, 6, 4, 1]) / 16, mode='valid')
+    extrema = significant_extrema(smooth, VIBRATO_MIN_DEPTH / 10)
+    if len(extrema) <= 2 * VIBRATO_MIN_CYCLES:
+        return None
+    t_ext, y_ext = times[extrema], smooth[extrema]
+    shortest = VIBRATO_MIN_PERIOD / 2 * (1 - VIBRATO_PERIOD_TOLERANCE)
+    longest = VIBRATO_MAX_PERIOD / 2 * (1 + VIBRATO_PERIOD_TOLERANCE)
+    regular = (np.diff(t_ext) >= shortest) & (np.diff(t_ext) <= longest)
+    # 半周期が VIBRATO_MIN_CYCLES * 2 個以上続くところを探す
+    runs, first = [], None
+    for k, ok in enumerate(list(regular) + [False]):
+        if ok and first is None:
+            first = k
+        elif not ok and first is not None:
+            last = k
+            # 端の揺れだけが飛び抜けて大きいときは、ビブラートに含めない
+            swings = np.abs(np.diff(y_ext))
+            while last - first >= 2 and swings[first] \
+                    > VIBRATO_MAX_SWING_RATIO * np.median(swings[first:last]):
+                first += 1
+            while last - first >= 2 and swings[last - 1] \
+                    > VIBRATO_MAX_SWING_RATIO * np.median(swings[first:last]):
+                last -= 1
+            if last - first >= 2 * VIBRATO_MIN_CYCLES:
+                runs.append((first, last))
+            first = None
+    if not runs:
+        return None
+    oscillation, weight = np.zeros(len(values)), np.ones(len(values))
+    for first, last in runs:
+        t_run, y_run = t_ext[first:last + 1], y_ext[first:last + 1]
+        # 揺れの中心: 極値と、その両隣の極値の平均との中点
+        neighbor = np.concatenate(
+            [y_run[1:2], (y_run[:-2] + y_run[2:]) / 2, y_run[-2:-1]])
+        center = np.interp(times, t_run, (y_run + neighbor) / 2)
+        quarter = (t_run[-1] - t_run[0]) / (last - first) / 2
+        inside = (times >= t_run[0]) & (times <= t_run[-1])
+        oscillation[inside] = (values - center)[inside]
+        # 最初と最後の極値の外側は、揺れの中心がわからないので、合わせる対象にしない
+        weight[(times >= t_run[0] - quarter) & (times <= t_run[-1] + quarter) & ~inside] = 0
+    first, last = max(runs, key=lambda run: t_ext[run[1]] - t_ext[run[0]])
+    period = 2 * (t_ext[last] - t_ext[first]) / (last - first)
+    return oscillation, weight, (float(t_ext[first]), float(t_ext[last]), float(period))
+
+
+def fit_vibrato(times, values, start, end, level):
+    """ノート1つぶんの音高に最もよく合うVBRの値を返す。合わなければ None を返す。
+
+    times, values: ノートの範囲の時刻[ms]と音高[10cent]
+    start, end: ノートの開始時刻と終了時刻[ms]
+    level: ノートの高さ[10cent]
+    """
+    length = end - start
+    found = find_oscillation(times, values) \
+        if length >= VIBRATO_MIN_CYCLES * VIBRATO_MIN_PERIOD else None
+    if found is None:
+        return None
+    oscillation, weight, (t_first, t_last, period) = found
+    t_note = times - start
+    energy = float(np.sum(oscillation ** 2))
+
+    def solve(ratio, period, fade_in, fade_out):
+        """長さ・周期・入・出を決めたときの、最適な振幅と位相、そのときの残差を返す。"""
+        span = length * ratio / 100
+        tau = t_note - (length - span)
+        fade = vibrato_fade(tau, span, fade_in, fade_out)
+        angle = 2 * np.pi * tau / period
+        basis = weight * np.stack([fade * np.sin(angle), fade * np.cos(angle)])
+        gram = basis @ basis.T
+        if abs(np.linalg.det(gram)) < 1e-9:
+            return energy, 0.0, 0.0
+        a, b = np.linalg.solve(gram, basis @ oscillation)
+        return float(np.sum((oscillation - a * basis[0] - b * basis[1]) ** 2)), a, b
+
+    # ビブラートは、最初の山か谷の半周期前より早くは始めない
+    longest = min(100, int(100 * (end - t_first + period / 2) / length))
+
+    def clip(params):
+        ratio, period, fade_in, fade_out = params
+        ratio = min(max(ratio, 1), longest)
+        period = min(max(period, VIBRATO_MIN_PERIOD), VIBRATO_MAX_PERIOD)
+        shortest = min(50, int(np.ceil(
+            100 * VIBRATO_MIN_FADE * period / (length * ratio / 100))))
+        fade_in = min(max(fade_in, shortest), 100 - shortest)
+        return ratio, period, fade_in, min(max(fade_out, shortest), 100 - fade_in)
+
+    # UTAUでは整数しか指定できないので、整数の範囲で探す。
+    # まず粗く全体を調べてから、1つずつ値を動かして、残差が小さくなるほうへ進む。
+    period = round(period)
+    briefest = min(longest, 100 * VIBRATO_MIN_CYCLES * VIBRATO_MIN_PERIOD / length)
+    best, best_error = None, np.inf
+    for ratio in np.unique(np.round(np.linspace(briefest, longest, 20))):
+        for fade_in in (0, 15, 30, 50, 75):
+            for fade_out in (0, 15, 30, 50):
+                params = clip((int(ratio), period, fade_in, fade_out))
+                error = solve(*params)[0]
+                if error < best_error:
+                    best, best_error = params, error
+    improved = True
+    while improved:
+        improved = False
+        for step in (8, 4, 2, 1):
+            for k in range(4):
+                for delta in (-step, step):
+                    params = list(best)
+                    params[k] += delta
+                    params = clip(params)
+                    error = solve(*params)[0]
+                    if error < best_error - 1e-9:
+                        best, best_error, improved = params, error, True
+    ratio, period, fade_in, fade_out = best
+    _, a, b = solve(*best)
+    depth = round(float(np.hypot(a, b)) * 10)
+    phase = round(float(np.arctan2(-b, a)) / (2 * np.pi) * 100)
+    if not VIBRATO_MIN_DEPTH <= depth <= VIBRATO_MAX_DEPTH \
+            or length * ratio / 100 < VIBRATO_MIN_CYCLES * period:
+        return None
+    vbr = [ratio, period, depth, fade_in, fade_out, phase, 0]
+    residual = weight * (oscillation - utau_vibrato(t_note, length, vbr))
+    if float(np.sum(residual ** 2)) > VIBRATO_MAX_RESIDUAL * energy:
+        return None
+    # 揺れの中心がノートの高さからずれているぶんを、VBRの「高さ」で表す
+    span = length * ratio / 100
+    fade = vibrato_fade(t_note - (length - span), span, fade_in, fade_out)
+    in_run = (times >= t_first) & (times <= t_last) & (fade >= 0.5)
+    if np.any(in_run):
+        # しゃくりなどに引きずられないように、中央値を使う
+        offset = 10 * float(np.median(
+            (values - oscillation - level)[in_run] / fade[in_run]))
+        if abs(offset) <= min(depth, VIBRATO_MAX_OFFSET):
+            vbr[6] = round(100 * offset / depth)
+    return vbr
+
+
 def is_rest(note) -> bool:
     """休符かどうか"""
     return 'R' in note.lyric or note.lyric.strip(' 　') in ('', '-')
@@ -215,6 +436,15 @@ def clear_pitch(note):
     note['PBW'] = '40'
     note['PBY'] = '0'
     note['PBM'] = ''
+    write_vibrato(note, None)
+
+
+def write_vibrato(note, vbr):
+    """ノートにビブラートを登録する。vbr が None のときは、ビブラートをなくす。"""
+    if vbr is not None:
+        note['VBR'] = ','.join(str(int(x)) for x in list(vbr[:7]) + [0])
+    elif note.get('VBR'):
+        note['VBR'] = NO_VIBRATO
 
 
 def note_level(note) -> float:
@@ -229,6 +459,9 @@ def write_phrase(notes, start, pitch, times, lead, previous_level=None):
     そこで、前のノートの音高が安定したところで前のノートの曲線を0に戻して終え、
     同じ時刻から次のノートの曲線を書き始める。
     こうすると、ノートの長さや高さをあとから変えても、段差ができない。
+
+    周期的な揺れはノートごとにビブラートとして登録し、
+    ピッチ点は、ビブラートを差し引いた曲線に合わせて置く。
 
     start: 最初のノートの開始時刻[ms]
     lead: 最初のノートの曲線を何ms手前から書き始めるか
@@ -249,6 +482,52 @@ def write_phrase(notes, start, pitch, times, lead, previous_level=None):
         first_anchor = [(float(grid[0]), previous_level)]
     repair_pitch_fall(grid, curve, borders[-1], levels[-1])
 
+    lengths = np.diff(borders)
+    vibratos = []
+    for level, t0, t1 in zip(levels, borders[:-1], borders[1:]):
+        inside = (grid >= t0) & (grid <= t1)
+        vibratos.append(fit_vibrato(grid[inside], curve[inside], t0, t1, level))
+
+    def plan(vibratos):
+        """ビブラートを差し引いた曲線にピッチ点を置き、ノートごとの誤差も返す。"""
+        wave = np.zeros(len(grid))
+        for vbr, t0, length in zip(vibratos, borders[:-1], lengths):
+            if vbr is not None:
+                wave += utau_vibrato(grid - t0, length, vbr)
+        points, shapes = place_points(
+            grid, curve - wave, borders, levels, first_anchor, previous_level is not None)
+        error = draw_points(grid, points, shapes) + wave - curve
+        # 極端に短いノートには、f0のフレームが1つも入らないことがある
+        errors = [float(np.mean(np.append(error[(grid >= t0) & (grid <= t1)], 0) ** 2))
+                  for t0, t1 in zip(borders[:-1], borders[1:])]
+        return points, shapes, errors
+
+    points, shapes, errors = plan([None] * len(notes))
+    if any(vbr is not None for vbr in vibratos):
+        # ビブラートにすると元のf0から遠ざかるノートは、ピッチ点だけで表す
+        worse = np.sqrt(plan(vibratos)[2]) > np.sqrt(errors) + VIBRATO_MAX_WORSENING / 10
+        vibratos = [None if bad else vbr for vbr, bad in zip(vibratos, worse)]
+        points, shapes, _ = plan(vibratos)
+
+    for i, note in enumerate(notes):
+        # 前のノートとつながっているか
+        joined = i > 0 or previous_level is not None
+        offsets = [round(t - borders[i]) for t, _ in points[i]]
+        heights = [y - levels[i] for _, y in points[i]]
+        # 前のノートとつながるとき、最初の点は必ず前のノートの高さになる(値は無視される)
+        note.pbs = [offsets[0], 0 if joined else heights[0]]
+        note.pbw = [t1 - t0 for t0, t1 in zip(offsets[:-1], offsets[1:])]
+        note.pby = heights[1:]
+        note.pbm = shapes[i]
+        write_vibrato(note, vibratos[i])
+
+
+def place_points(grid, curve, borders, levels, first_anchor, joined):
+    """曲線を表すピッチ点を選ぶ。
+
+    ノートごとの、点 (時刻, 音高) のリストと、点の間の曲線の形状のリストを返す。
+    joined: 最初のノートが、その前のノートとつながっているか
+    """
     # ノートの曲線どうしの継ぎ目。必ずノート本来の高さを通るようにする。
     anchors = first_anchor + [
         (find_stable_time(grid, curve, level, t0, t1), level)
@@ -261,22 +540,28 @@ def write_phrase(notes, start, pitch, times, lead, previous_level=None):
     candidates = [(float(grid[i]), round_pitch(curve[i])) for i in extrema]
     candidates += [(float(grid[0] + i * FRAME_PERIOD), y) for i, y in inflections]
 
-    for i, note in enumerate(notes):
-        # 前のノートとつながっているか
-        joined = i > 0 or previous_level is not None
+    all_points, all_shapes = [], []
+    for i in range(len(levels)):
         points = select_points(
             anchors[i], anchors[i + 1],
             [p for p in candidates
-             if not joined or p[0] >= anchors[i][0] + MIN_TRANSITION_MS])
-        shapes = [choose_shape(curve, grid, p0, p1)
-                  for p0, p1 in zip(points[:-1], points[1:])]
-        offsets = [round(t - borders[i]) for t, _ in points]
-        heights = [y - levels[i] for _, y in points]
-        # 前のノートとつながるとき、最初の点は必ず前のノートの高さになる(値は無視される)
-        note.pbs = [offsets[0], 0 if joined else heights[0]]
-        note.pbw = [t1 - t0 for t0, t1 in zip(offsets[:-1], offsets[1:])]
-        note.pby = heights[1:]
-        note.pbm = shapes
+             if not (joined or i > 0) or p[0] >= anchors[i][0] + MIN_TRANSITION_MS])
+        all_points.append(points)
+        all_shapes.append([choose_shape(curve, grid, p0, p1)
+                           for p0, p1 in zip(points[:-1], points[1:])])
+    return all_points, all_shapes
+
+
+def draw_points(grid, all_points, all_shapes):
+    """ピッチ点をつないだ曲線を返す。"""
+    result = np.full(len(grid), all_points[0][0][1], dtype=float)
+    for points, shapes in zip(all_points, all_shapes):
+        for (t0, y0), (t1, y1), shape in zip(points[:-1], points[1:], shapes):
+            inside = (grid >= t0) & (grid < t1)
+            result[inside] = y0 + (y1 - y0) * PITCH_SHAPES[shape](
+                (grid[inside] - t0) / (t1 - t0))
+        result[grid >= points[-1][0]] = points[-1][1]
+    return result
 
 
 def write_pitch(ust, pitch, times):
@@ -316,7 +601,7 @@ def main(path_f0, path_plugin):
 
 
 if __name__ == '__main__':
-    print('f0_feedbacker.py (2026-12-31) ---------------------------')
+    print('f0_feedbacker.py (2027-01-01) ---------------------------')
     parser = ArgumentParser()
     parser.add_argument('--f0', help='f0.csvのパス')
     parser.add_argument('--feedback', help='UTAUにフィードバックするために上書きするtmpファイル')

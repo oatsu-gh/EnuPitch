@@ -38,7 +38,8 @@ def note_curve(ust, i, t):
         y[0] = 10 * (ust.notes[i - 1].notenum - note.notenum)
     k = np.clip(np.searchsorted(x, t, side='right'), 1, len(x) - 1)
     r = np.clip((t - x[k - 1]) / np.maximum(x[k] - x[k - 1], 1e-9), 0, 1)
-    ratio = [fb.PITCH_SHAPES[note.pbm[j - 1]](v) for j, v in zip(k, r)]
+    shapes = note.pbm or [''] * len(note.pbw)
+    ratio = [fb.PITCH_SHAPES[shapes[j - 1]](v) for j, v in zip(k, r)]
     return y[k - 1] + (y[k] - y[k - 1]) * np.array(ratio)
 
 
@@ -46,6 +47,7 @@ def utau_pitch(ust):
     """UTAU 0.4.19と同じ規則で、1msごとの音高[10cent]を計算する。休符はnan。
 
     前のノートの曲線に、次のノートの曲線が差分として足される。
+    ビブラートは、そのノートの範囲にだけ足される。
     """
     result = []
     for i, note in enumerate(ust.notes):
@@ -57,6 +59,8 @@ def utau_pitch(ust):
         if i + 1 < len(ust.notes) and not fb.is_rest(ust.notes[i + 1]):
             y += (note_curve(ust, i + 1, t - note.length_ms)
                   + 10 * (ust.notes[i + 1].notenum - note.notenum))
+        if note.vbr:
+            y += fb.utau_vibrato(t, note.length_ms, note.vbr)
         result.append(y)
     return np.concatenate(result)
 
@@ -172,3 +176,129 @@ def test_extension_path_does_not_need_utau(monkeypatch):
         raise FileNotFoundError
     monkeypatch.setattr(utaupy.utau, 'utau_root', fail)
     assert enulib.extensions.parse_extension_path('%e/a.py').endswith('/a.py')
+
+
+# UTAU 0.4.19 が resampler に渡した音高[cent]の実測値。
+# 長さ1000msのノートの 500ms から 31.25ms ごと (テンポ120で6サンプルごと)
+MEASURED_VIBRATO = {
+    (50, 200, 100, 25, 25, 0, 50): [
+        0, 34, 72, 51, -23, -47, 14, 108, 150, 103, 9, -49, -18, 54, 70, 31, 0],
+    (50, 200, 100, 0, 0, -25, -50): [
+        34, 4, -90, -149, -119, -28, 43, 31, -53, -135, -141, -66, 23, 47, -15, -109, 0],
+    (33, 150, 40, 60, 60, 0, 0): [
+        0, 0, 0, 0, 0, 0, 3, 9, -4, -23, -8, 31, 18, -9, -12, 0, 0],
+}
+
+
+@pytest.mark.parametrize('vbr', MEASURED_VIBRATO)
+def test_utau_vibrato_matches_utau(vbr):
+    t = 500 + 31.25 * np.arange(17)
+    result = 10 * fb.utau_vibrato(t, 1000, vbr)
+    # ビブラートの最初の1サンプルだけは、UTAUの値が式より小さくなる
+    assert np.allclose(result[1:], MEASURED_VIBRATO[vbr][1:], atol=6)
+
+
+def feedback_single_note(tmp_path, wave, length=1920, extra=''):
+    """高さ60・長さlength[tick]のノートに、ノートの高さからのずれ wave(t)[10cent] を書き戻す。
+
+    前後に休符を置く。書き戻したあとのノートと、元の音高、UTAUが出す音高を返す。
+    """
+    path = make_plugin(tmp_path / 'a.tmp', [('R', 480, 60), ('あ', length, 60), ('R', 480, 60)])
+    text = (tmp_path / 'a.tmp').read_text(encoding='cp932')
+    (tmp_path / 'a.tmp').write_text(
+        text.replace('NoteNum=60\n', 'NoteNum=60\n' + extra), encoding='cp932')
+    ust = utaupy.utauplugin.load(path)
+    start, end = ust.notes[0].length_ms, ust.notes[0].length_ms + ust.notes[1].length_ms
+    t = np.arange(0, end + 500, 5.0)
+    inside = (t >= start) & (t < end)
+    pitch = np.full(len(t), fb.note_level(ust.notes[1]))
+    pitch[inside] += wave(t[inside] - start)
+    np.savetxt(tmp_path / 'f0.csv', 440 * 2 ** (pitch / 120))
+    fb.main(str(tmp_path / 'f0.csv'), path)
+    pitchbend_cleaner.main(path)
+    ust = utaupy.utauplugin.load(path)
+    t = np.arange(round(start), round(end), dtype=float)
+    return ust.notes[1], np.interp(t, np.arange(len(pitch)) * 5.0, pitch), utau_pitch(ust)[
+        round(start):round(end)]
+
+
+def has_vibrato(note) -> bool:
+    return note.vbr is not None and note.vbr[0] > 0 and note.vbr[2] > 0
+
+
+@pytest.mark.parametrize('vbr', [
+    (60, 170, 40, 20, 10, 0, 0), (100, 140, 25, 10, 10, 30, 0), (35, 220, 70, 50, 30, -20, 0),
+    (80, 180, 30, 30, 30, 0, 50)])
+def test_vibrato_is_reproduced(tmp_path, vbr):
+    """UTAUのビブラートと同じ形の揺れから、元の値を推定できること"""
+    note, pitch, result = feedback_single_note(
+        tmp_path, lambda t: fb.utau_vibrato(t, 2000, vbr))
+    assert has_vibrato(note)
+    ratio, period, depth, fade_in, fade_out = note.vbr[:5]
+    assert abs(period - vbr[1]) <= 6 and abs(depth - vbr[2]) <= 0.15 * vbr[2]
+    if vbr[6] == 0:
+        # 「高さ」があると、長さと入の組み合わせは1通りに決まらない
+        assert abs(ratio - vbr[0]) <= 3
+        assert abs(fade_in - vbr[3]) <= 8 and abs(fade_out - vbr[4]) <= 8
+    # 位相は長さの誤差を打ち消すように決まるので、波形で比べる
+    assert np.sqrt(np.mean((result - pitch) ** 2)) < 0.6  # 6cent未満
+    # ピッチ点は、揺れを除いた平らな曲線だけを表す
+    assert len(note.pby) <= 2 and max(abs(y) for y in note.pby) == 0
+
+
+def test_vibrato_is_removed_from_pitch_points(tmp_path):
+    """ゆっくりした音高の動きはピッチ点で、速い揺れはビブラートで表すこと"""
+    def wave(t):
+        return 10 * np.sin(np.pi * t / 2000) + fb.utau_vibrato(
+            t, 2000, (70, 175, 35, 20, 15, 0, 0))
+    note, pitch, result = feedback_single_note(tmp_path, wave)
+    assert has_vibrato(note) and abs(note.vbr[1] - 175) <= 3 and abs(note.vbr[2] - 35) <= 5
+    assert len(note.pby) <= 6 and note.vbr[6] == 0
+    assert np.sqrt(np.mean((result - pitch) ** 2)) < 1.5
+
+
+@pytest.mark.parametrize('wave', [
+    lambda t: np.zeros(len(t)),
+    lambda t: 0.3 * np.sin(2 * np.pi * t / 170),                      # 浅すぎる
+    lambda t: 4 * np.sin(2 * np.pi * t / 600),                        # 遅すぎる
+    lambda t: 4 * np.sin(2 * np.pi * t / 60),                         # 速すぎる
+    lambda t: 4 * np.sin(2 * np.pi * t / 170) * (t > 1700),           # 2周期に満たない
+    lambda t: 4 * np.sin(2 * np.pi * t / 170) * (t < 700),            # ノートの途中で終わる
+    lambda t: 8 * np.exp(-t / 80) * np.cos(2 * np.pi * t / 170),      # 出だしのしゃくり
+], ids=['flat', 'shallow', 'slow', 'fast', 'short', 'ends_early', 'overshoot'])
+def test_no_vibrato(tmp_path, wave):
+    note, pitch, result = feedback_single_note(
+        tmp_path, wave, extra='VBR=65,180,35,20,20,0,0,0\n')
+    # もとのビブラートが残らないこと
+    assert not has_vibrato(note) and note['VBR'] == fb.NO_VIBRATO
+    assert np.sqrt(np.mean((result - pitch) ** 2)) < 3
+
+
+def test_vibrato_entry_is_not_added_without_vibrato(tmp_path):
+    note, _, _ = feedback_single_note(tmp_path, lambda t: np.zeros(len(t)))
+    assert 'VBR' not in note
+
+
+def test_vibrato_in_joined_notes(tmp_path):
+    """休符を挟まずに続くノートのそれぞれに、ビブラートを付けること"""
+    path = make_plugin(tmp_path / 'a.tmp', [('R', 480, 60)] + [
+        ('あ', 1920, 60 + 2 * (i % 2)) for i in range(4)] + [('R', 480, 62)])
+    ust = utaupy.utauplugin.load(path)
+    t = np.arange(0, sum(n.length_ms for n in ust.notes) + 5, 5)
+    # 休符は500ms、ノートは2000ms
+    index = np.clip((t - 500) // 2000 + 1, 0, 5).astype(int)
+    pitch = np.array([fb.note_level(n) for n in ust.notes])[index]
+    pitch = np.convolve(np.pad(pitch, 10, mode='edge'), np.hanning(23)[1:-1] / 11, 'valid')
+    for i in range(4):
+        pitch += fb.utau_vibrato(t - 500 - 2000 * i, 2000, (60 + 10 * i, 180, 40, 20, 10, 0, 0))
+    np.savetxt(tmp_path / 'f0.csv', 440 * 2 ** (pitch / 120))
+    fb.main(str(tmp_path / 'f0.csv'), path)
+    pitchbend_cleaner.main(path)
+    ust = utaupy.utauplugin.load(path)
+    for i, note in enumerate(ust.notes[1:5]):
+        assert has_vibrato(note) and len(note.pby) <= 4
+        assert abs(note.vbr[0] - 60 - 10 * i) <= 3 and abs(note.vbr[1] - 180) <= 3
+    result = utau_pitch(ust)[500:8500]
+    error = result - np.interp(np.arange(500, 8500), t, pitch)
+    assert np.sqrt(np.mean(error ** 2)) < 2.5
+
