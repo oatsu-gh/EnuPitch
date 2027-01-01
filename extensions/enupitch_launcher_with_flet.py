@@ -19,6 +19,7 @@ Rock    : 0-3
 Breathy : 0-6
 Pop     : 0-3
 Growl   : 0-3
+(Growl は同梱の5スタイルのモデルでは使えないので、選択肢に入れていない。)
 強弱と相性があるらしいけどEnuPitch的には気にしないでいいと思ってるので、ラジオボックスで実装する。
 何もしなかったら Standard 3 らしい。
 
@@ -81,7 +82,6 @@ STYLE_DICT = {
     'Rock': 'rock3',
     'Breathy': 'breathy6',
     'Pop': 'pop3',
-    'Growl': 'growl3'
 }
 
 
@@ -169,8 +169,6 @@ def flet_ui(page: ft.Page):
                          active_color=ft.colors.ORANGE),
                 ft.Radio(value="Pop", label="Pop",
                          active_color=ft.colors.PINK),
-                ft.Radio(value="Growl", label="Growl",
-                         active_color=ft.colors.TEAL),
             ],
             alignment=ft.MainAxisAlignment.START,
         ),
