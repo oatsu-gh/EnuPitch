@@ -20,10 +20,11 @@ from os.path import exists, join
 import numpy as np
 import onnxruntime
 import yaml
-from nnmnkwii.frontend import merlin as fe
-from nnmnkwii.io import hts
-from nnmnkwii.preprocessing.f0 import interp1d
 from scipy import signal
+
+from .nnmnkwii_lite import hts
+from .nnmnkwii_lite import merlin as fe
+from .nnmnkwii_lite.f0 import interp1d
 
 ONNX_FILES = {
     'timelag': 'timelag_model.onnx',
@@ -81,7 +82,7 @@ def midi_to_continuous_lf0(notenums: np.ndarray) -> np.ndarray:
 
 def lowpass_filter(x: np.ndarray, fs: int, cutoff: float, order: int = 5) -> np.ndarray:
     """ゼロ位相のローパスフィルタ"""
-    b, a = signal.butter(order, [cutoff / (fs // 2)], 'lowpass')
+    b, a = signal.butter(order, cutoff / (fs // 2), 'lowpass')
     # 短すぎるとフィルタをかけられない
     if len(x) <= max(len(a), len(b)) * (order // 2 + 1):
         return x

@@ -37,6 +37,7 @@
 ### v0.3.0
 
 - 推論を ONNX Runtime で行うようにした
+- 同梱の python を 3.14 に更新
   - f0 以外 (mgc, bap, vuv, ボコーダー) の推論を省いた
   - PyTorch と NNSVS が不要になり、初回起動時の PyTorch のインストールもなくなった
 - レンダリングに失敗する不具合を修正
@@ -54,6 +55,16 @@
 
 ## 開発者用のメモ
 
+### 開発環境
+
+[uv](https://docs.astral.sh/uv/) を使います。Python は 3.14 です。(3.15 は onnxruntime が未対応)
+
+- `uv sync` … 開発用の環境を作る
+- `uv run pytest` … テストを実行する
+- `uv run enupitch.py (UTAUプラグイン用の一時ファイル)` … プラグインを実行する
+
+依存パッケージを更新するときは `uv lock --upgrade` を実行して、`uv.lock` をコミットしてください。
+
 ### モデルの ONNX への変換
 
 EnuPitch の実行には、NNSVS のモデルを変換した `timelag_model.onnx`, `duration_model.onnx`, `lf0_model.onnx` が必要です。
@@ -62,15 +73,31 @@ EnuPitch の実行には、NNSVS のモデルを変換した `timelag_model.onnx
 2. `python -m pip install -r requirements_convert.txt`
 3. `python convert_model_to_onnx.py model/(モデルのフォルダ)`
 
-変換に使う Python は、配布用の python-embed とは別のものを使ってください。
+変換には PyTorch が必要なので、開発用の環境とは別の Python を使ってください。
 
-### python-3.12.7-embed-amd64 での環境構築手順
+### 配布用 zip の作成
 
-- pysptk (nnmnkwii が使用) をインストールするときに dll とか h ファイルとかが必要なので、インストール版の Python からコピーする。(2024/10/14)
-  - python/include/  → python-embeddable/include/
-  - python/libs/  → python-embeddable/libs/
-- `python ./get-pip.py --no-warn-script-location`
-- `python -m pip install -r requirements.txt --no-warn-script-location`
+`uv run --no-project prepare_enupitch_release.py` を実行すると `_release` フォルダに zip ができます。
+
+- python.org の embeddable Python を取得し、SHA256 を照合します。
+- `uv.lock` のとおりのパッケージを、ハッシュを照合しながら入れます。
+- 利用者のPCでは何もダウンロードしません。
+
+### GitHub Actions
+
+`.github/workflows/build.yml` が、push のたびに次のことをします。
+
+1. テスト (Windows と Linux)
+2. モデルの ONNX への変換 (v0.2.0 のリリースに含まれるモデルを使用。結果はキャッシュされます)
+3. 配布用 zip の作成と、Windows での動作確認
+4. zip をワークフローの成果物 (Artifacts) として保存
+
+### リリースの手順
+
+1. `pyproject.toml` と `enupitch.py` のバージョンを書き換えて、main にマージする。
+2. `v0.3.0` のようなタグを push する。
+3. GitHub Actions が zip を作り、そのタグのリリース (なければ下書きを作成) に添付する。
+4. リリースの内容を確認して公開する。
 
 ## 連絡先
 

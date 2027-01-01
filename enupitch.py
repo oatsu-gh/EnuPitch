@@ -21,7 +21,6 @@ import colored_traceback.always  # pylint: disable=unused-import
 import numpy as np
 import utaupy
 import yaml
-from nnmnkwii.io import hts
 
 logging.basicConfig(stream=sys.stdout,
                     format="%(asctime)s [%(levelname)s] %(message)s",
@@ -31,6 +30,7 @@ logging.basicConfig(stream=sys.stdout,
 sys.path.append(dirname(abspath(__file__)))
 import enulib  # pylint: disable=C0413
 from enulib.f0_engine import F0Engine, repair_timing  # pylint: disable=C0413
+from enulib.nnmnkwii_lite import hts  # pylint: disable=C0413
 
 VERSION = '0.3.0'
 MODEL_NAME = 'ENUNU_NamineRitsuCC_#4230_5styles_WD_HN-uSFGAN_BEAT'
@@ -235,7 +235,7 @@ class EnuPitch(F0Engine):
         """フルラベルからf0を生成する。
 
         Args:
-            labels (nnmnkwii.io.hts.HTSLabelFile): HTS labels
+            labels (hts.HTSLabelFile): HTS labels
         """
         # 発声タイミングを推論する (labels の時刻はこの中で丸められる)
         timing_labels = self.predict_timing(labels)
