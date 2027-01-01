@@ -124,7 +124,7 @@ def flet_ui(page: ft.Page):
         launch_button.update()
         edit_ust_flags(loudness=loudness.value,
                        style=style.value,
-                       style_shift_amount=style_shift_amount.value)
+                       style_shift_amount=style_shift_amounts[style_shift_selector.selected_index])
         page.window.close()
 
     page.window.center()
@@ -177,8 +177,8 @@ def flet_ui(page: ft.Page):
         value='Standard',
     )
 
-    style_shift_amount = ft.TextField(
-        value="0", text_align="center", width=100)
+    # 選択肢に表示する順に並べたスタイルシフトの量
+    style_shift_amounts = [f'{i:+d}' if i else '0' for i in range(-6, 7)]
 
     # スタイルシフトの量を指定するUi
     style_shift_selector = ft.CupertinoSlidingSegmentedButton(
