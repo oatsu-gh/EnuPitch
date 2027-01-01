@@ -135,6 +135,11 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: RELEASE_NOTES.md
+          sparse-checkout-cone-mode: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: package
@@ -144,6 +149,6 @@ jobs:
         run: |
           if ! gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft \
-              --verify-tag --title "EnuPitch $GITHUB_REF_NAME" --generate-notes
+              --verify-tag --title "EnuPitch $GITHUB_REF_NAME" --notes-file RELEASE_NOTES.md
           fi
           gh release upload "$GITHUB_REF_NAME" ./*.zip --repo "$GITHUB_REPOSITORY" --clobber

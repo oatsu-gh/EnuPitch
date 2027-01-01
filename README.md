@@ -94,9 +94,9 @@ EnuPitch の実行には、NNSVS のモデルを変換した `timelag_model.onnx
 
 ### リリースの手順
 
-1. `pyproject.toml` と `enupitch.py` のバージョンを書き換えて、main にマージする。
+1. `pyproject.toml` と `enupitch.py` のバージョン、`RELEASE_NOTES.md` を書き換えて、main にマージする。
 2. `v0.3.0` のようなタグを push する。
-3. GitHub Actions が zip を作り、そのタグのリリース (なければ下書きを作成) に添付する。
+3. GitHub Actions が zip を作り、そのタグのリリースに添付する。リリースがなければ、`RELEASE_NOTES.md` の内容で下書きを作る。
 4. リリースの内容を確認して公開する。
 
 ## 連絡先
