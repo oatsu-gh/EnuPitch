@@ -4,19 +4,44 @@
 に含まれている flag_separator.py を改造したもの。
 
 改造内容
-スタイルシフトのフラグとかぶらないように、1文字フラグに反応しない用にした。
+- スタイルシフトのフラグとかぶらないように、1文字フラグに反応しない用にした。
+- モデルのhedファイルが growl (g) に対応していないときは、ラベルに g を付けないようにした。
+  (5スタイルのモデルで、スタイルの指定がまったく効かなくなるのを防ぐ)
 
 """
 
 import os
 import re
 import sys
+from glob import glob
 
 import utaupy
 
 # -----------------------------------モデルに合わせて調整が必要　ここから-------------------------------------------------------
 # フラグに何も入力しなかった場合のフラグ
 DEFAULT_FLAGS = 'p9:0300/p16:s3s0r0b0p0g0'
+
+
+def model_supports_growl() -> bool:
+    """モデルのhedファイルが growl (s0s0r0b0p0g1 のような形式) に対応しているか調べる
+
+    このファイルはモデルのフォルダ内の flag_separator フォルダに置かれるので、
+    その1つ上のフォルダにあるhedファイルを読む。見つからないときは対応しているものとして扱う。
+    """
+    model_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    paths = glob(os.path.join(model_dir, '*.hed'))
+    if not paths:
+        return True
+    for path in paths:
+        with open(path, encoding='utf-8', errors='ignore') as f:
+            if re.search(r's\ds\dr\db\dp\dg\d', f.read()):
+                return True
+    return False
+
+
+def remove_growl(flags: str) -> str:
+    """p16:s3s0r0b0p0g0 のようなフラグから g0 の部分を取り除く"""
+    return re.sub(r'(s\ds\dr\db\dp\d)g\d', r'\1', flags)
 # フラグを短くする
 
 
@@ -84,6 +109,7 @@ def main():
 
     # USTをロードしてフラグを取得して/で割って:で割った。次いでに歌詞とセクション番号も取った
     ust = utaupy.ust.load(ustpath)
+    supports_growl = model_supports_growl()
     # splited_by_slash = []
     splited_by_colon = []
     for i, note in enumerate(ust.notes):
@@ -91,6 +117,8 @@ def main():
             note.flag = short(note.flag)  # 追記
         if note.flag == "" and note.lyric != 'R':
             note.flag = DEFAULT_FLAGS
+        if not supports_growl:
+            note.flag = remove_growl(note.flag)
         flag_array = note.flags.split('/')
         flag_array.append(f"lyric:{note.lyric}")
         flag_array.append(f"section:{note.tag}")

@@ -1,5 +1,6 @@
 @echo off
 
-python-3.8.10-embed-amd64\python.exe EnuPitch.py %*
+rem For development. prepare_enupitch_release.py creates another enupitch.bat for distribution.
+uv run --frozen enupitch.py %*
 
 PAUSE

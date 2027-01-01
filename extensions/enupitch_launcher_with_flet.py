@@ -19,6 +19,7 @@ Rock    : 0-3
 Breathy : 0-6
 Pop     : 0-3
 Growl   : 0-3
+(Growl は同梱の5スタイルのモデルでは使えないので、選択肢に入れていない。)
 強弱と相性があるらしいけどEnuPitch的には気にしないでいいと思ってるので、ラジオボックスで実装する。
 何もしなかったら Standard 3 らしい。
 
@@ -81,7 +82,6 @@ STYLE_DICT = {
     'Rock': 'rock3',
     'Breathy': 'breathy6',
     'Pop': 'pop3',
-    'Growl': 'growl3'
 }
 
 
@@ -124,7 +124,7 @@ def flet_ui(page: ft.Page):
         launch_button.update()
         edit_ust_flags(loudness=loudness.value,
                        style=style.value,
-                       style_shift_amount=style_shift_amount.value)
+                       style_shift_amount=style_shift_amounts[style_shift_selector.selected_index])
         page.window.close()
 
     page.window.center()
@@ -169,16 +169,14 @@ def flet_ui(page: ft.Page):
                          active_color=ft.colors.ORANGE),
                 ft.Radio(value="Pop", label="Pop",
                          active_color=ft.colors.PINK),
-                ft.Radio(value="Growl", label="Growl",
-                         active_color=ft.colors.TEAL),
             ],
             alignment=ft.MainAxisAlignment.START,
         ),
         value='Standard',
     )
 
-    style_shift_amount = ft.TextField(
-        value="0", text_align="center", width=100)
+    # 選択肢に表示する順に並べたスタイルシフトの量
+    style_shift_amounts = [f'{i:+d}' if i else '0' for i in range(-6, 7)]
 
     # スタイルシフトの量を指定するUi
     style_shift_selector = ft.CupertinoSlidingSegmentedButton(

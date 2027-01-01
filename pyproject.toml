@@ -1,0 +1,29 @@
+[project]
+name = "enupitch"
+version = "0.3.0"
+description = "ピッチを自動生成するUTAUプラグイン"
+readme = "README.md"
+requires-python = ">=3.12,<3.15"
+dependencies = [
+    "colored-traceback",
+    # enupitch_launcher_with_flet.py が 0.24 系のAPIで書かれている
+    "flet==0.24.1",
+    "jaconv",
+    # onnxruntime が必要とする Visual C++ ランタイム (MSVCP140.dll など) を同梱するため
+    "msvc-runtime; sys_platform == 'win32'",
+    "numpy",
+    "onnxruntime",
+    "pyyaml",
+    "scipy",
+    "utaupy",
+]
+
+[dependency-groups]
+dev = ["pytest"]
+
+[tool.uv]
+# プラグインとして配布するので、パッケージとしてはインストールしない
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

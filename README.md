@@ -30,32 +30,76 @@
 - 同梱の python を 3.12.7 に更新
 - pytorch のインストールに light-the-torch を使うようにした
 
-## v0.2.1
+### v0.2.1
 
 - 同梱モデルの拡張機能 beat_applier の一部パラメータが常に 4/4 になる不具合を (カノンさんが) 修正
 
-## Python-Embed 環境構築のメモ
+### v0.3.0
 
-### python-3.12.7-embed-amd64 での環境構築手順
+- 推論を ONNX Runtime で行うようにした
+- 同梱の python を 3.14 に更新
+  - f0 以外 (mgc, bap, vuv, ボコーダー) の推論を省いた
+  - PyTorch と NNSVS が不要になり、初回起動時の PyTorch のインストールもなくなった
+- レンダリングに失敗する不具合を修正
+  - 最新の PyTorch では起動できない
+  - 「かっ」のように複数の音を含む歌詞、「ー」「+」などの変換テーブルにない歌詞、休符だけの選択、1ノートだけの選択
+  - UTAU がレジストリに登録されていない環境
+- スタイル選択画面でスタイルシフトの選択が反映されない不具合を修正
+- スタイルの指定がピッチに反映されない不具合を修正 (flag_separator_for_enupitch.py)
+- ピッチがノート位置からずれる不具合を修正
+  - 短いノートで時刻の丸め誤差が累積する
+  - 途中の休符でテンポを変更しているとき、それ以降がずれる
+- ピッチ点を間引くとき、極値に加えて変曲点も残し、ピッチ曲線の形状 (PBM) を元の f0 に合わせて選ぶようにした
+- ピッチ点の音高を四分音 (50cent) 単位に丸めるようにした
+  - 単位は `extensions/f0_feedbacker.py` の `PBY_UNIT_CENT` で変更できます。
+- 前のノートの音高が安定したところから次のノートのピッチを書き始めるようにした
+  - ノートの高さや長さをあとから変えても、継ぎ目がなめらかにつながります。
 
-- pysptk をインストールするときに dll とか h ファイルとかが必要なので、インストール版の Python からコピーする。(2024/10/14)
-  - python/include/  → python-embeddable/include/
-  - python/libs/  → python-embeddable/libs/
-- pysptk をインストールするときと uSFGAN を使うときに tcl/tk が必要なので、インストール版の Python から下記内容でコピーして対処。(2024/10/14)
-  - python/tcl/  → python-embeddable/tcl/
-  - python/Lib/tkinter/ → python/tkinter/
-  - python/DLLs/\_tkinter.pyd → python-embeddable/\_tkinter.pyd 
-  - python/DLLs/tcl86t.dll → python-embeddable/tcl86t.dll
-  - python/DLLs/tk86t.dll→ python-embeddable/tk86t.dll 
-  - python/DLLs/zlib1.dll → python-embeddable/zlib1.dll
+## 開発者用のメモ
 
-- `python ./get-pip.py --no-warn-script-location`
-- `python -m pip install -r requirements.txt --no-warn-script-location`
-- nnsvs をダウンロード (https://github.com/nnsvs/nnsvs)
-- uSFGAN は HN-UnifiedSourceFilterGAN-nnsvs を DL
-- ParallelWaveGAN は ParallelWaveGAN-nnsvs をDL (https://github.com/nnsvs/ParallelWaveGAN)
-- SiFiGAN は SiFiGAN-nnsvs を DL (https://github.com/nnsvs/SiFiGAN)
-  - pip で python embeddable に SiFiGAN をインストールする場合は docopt が無いとエラーが出るので、インストール版の Python から docopt をコピーして対処。(2024/05/19)
+### 開発環境
+
+[uv](https://docs.astral.sh/uv/) を使います。Python は 3.14 です。(3.15 は onnxruntime が未対応)
+
+- `uv sync` … 開発用の環境を作る
+- `uv run pytest` … テストを実行する
+- `uv run enupitch.py (UTAUプラグイン用の一時ファイル)` … プラグインを実行する
+
+依存パッケージを更新するときは `uv lock --upgrade` を実行して、`uv.lock` をコミットしてください。
+
+### モデルの ONNX への変換
+
+EnuPitch の実行には、NNSVS のモデルを変換した `timelag_model.onnx`, `duration_model.onnx`, `lf0_model.onnx` が必要です。
+
+1. https://github.com/oatsu-gh/nnsvs をダウンロードして `nnsvs-master` フォルダに置く。
+2. `python -m pip install -r requirements_convert.txt`
+3. `python convert_model_to_onnx.py model/(モデルのフォルダ)`
+
+変換には PyTorch が必要なので、開発用の環境とは別の Python を使ってください。
+
+### 配布用 zip の作成
+
+`uv run --no-project prepare_enupitch_release.py` を実行すると `_release` フォルダに zip ができます。
+
+- python.org の embeddable Python を取得し、SHA256 を照合します。
+- `uv.lock` のとおりのパッケージを、ハッシュを照合しながら入れます。
+- 利用者のPCでは何もダウンロードしません。
+
+### GitHub Actions
+
+`.github/workflows/build.yml` が、push のたびに次のことをします。
+
+1. テスト (Windows と Linux)
+2. モデルの ONNX への変換 (v0.2.0 のリリースに含まれるモデルを使用。結果はキャッシュされます)
+3. 配布用 zip の作成と、Windows での動作確認
+4. zip をワークフローの成果物 (Artifacts) として保存
+
+### リリースの手順
+
+1. `pyproject.toml` と `enupitch.py` のバージョン、`RELEASE_NOTES.md` を書き換えて、main にマージする。
+2. `v0.3.0` のようなタグを push する。
+3. GitHub Actions が zip を作り、そのタグのリリースに添付する。リリースがなければ、`RELEASE_NOTES.md` の内容で下書きを作る。
+4. リリースの内容を確認して公開する。
 
 ## 連絡先
 

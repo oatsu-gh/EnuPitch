@@ -7,3 +7,5 @@ SiFiGAN-*
 *.ust
 *.tmp
 *.zip
+_release/
+.venv/

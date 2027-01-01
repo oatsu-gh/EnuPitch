@@ -3,10 +3,15 @@
 """
 超歌詞すっぴんプラグイン
 """
+import sys
 from argparse import ArgumentParser
+from os.path import abspath, dirname
 
 import jaconv
 import utaupy
+
+sys.path.append(dirname(dirname(abspath(__file__))))
+from enulib.lyric import normalize_notes  # pylint: disable=C0413
 
 
 def force_lyric_zenkaku_hiragana(plugin):
@@ -65,15 +70,19 @@ def suppin_lyric(plugin):
 
 def join_R(plugin):
     """
-    給付が連続しているときに結合する。
+    休符が連続しているときに結合する。
     """
-    for i, note in enumerate(plugin.notes[:-1]):
-        next_note = plugin.notes[i + 1]
-        if note.lyric == 'R' and next_note.lyric == 'R':
-            # 直後の休符を伸ばす
-            next_note.length += note.length
-            # 今の休符を削除 ([#DELETE] にする)
-            note.delete()
+    new_notes = []
+    for note in plugin.notes:
+        previous_note = new_notes[-1] if len(new_notes) > 0 else None
+        # テンポが違う休符を結合すると、以降のノートの時刻やテンポがずれるので結合しない。
+        if previous_note is not None \
+                and note.lyric == 'R' and previous_note.lyric == 'R' \
+                and note.tempo == previous_note.tempo:
+            previous_note.length += note.length
+        else:
+            new_notes.append(note)
+    plugin.notes = new_notes
 
 
 def main():
@@ -81,7 +90,8 @@ def main():
     平仮名にしてからすっぴん化する。
     """
     parser = ArgumentParser()
-    parser.add_argument('--ust', help='発声タイミングの情報を持ったHTSフルラベルファイルのパス')
+    parser.add_argument('--ust', help='USTファイルのパス')
+    parser.add_argument('--table', help='歌詞→音素の変換テーブルのパス')
     # 使わない引数は無視
     args, _ = parser.parse_known_args()
     path_plugin = args.ust
@@ -90,12 +100,14 @@ def main():
     force_lyric_zenkaku_hiragana(plugin)
     replace_special_lyric(plugin)
     suppin_lyric(plugin)
+    if args.table is not None:
+        normalize_notes(plugin, utaupy.table.load(args.table))
     join_R(plugin)
     plugin.write(path_plugin)
 
 
 if __name__ == '__main__':
-    print('very_suppin_lyric_for_enunu.py (2024-10-07) -----------')
+    print('very_suppin_lyric_for_enunu.py (2026-12-31) -----------')
     main()
     print('かしを ぜんぶ ひらがなの たんどくおんに したよ')
     print('-------------------------------------------------------')

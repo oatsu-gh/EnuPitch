@@ -1,0 +1,154 @@
+name: build
+
+# テスト → モデルのONNX変換 → 配布用zipの作成と動作確認。
+# v から始まるタグをpushしたときは、zipをそのタグのリリース(下書き)に添付する。
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # モデルは過去のリリースのzipから取り出して、ONNXに変換する
+  MODEL_RELEASE_TAG: v0.2.0
+  MODEL_RELEASE_ASSET: EnuPitch-0.2.0.zip
+  # ONNXへの変換に使うもの
+  NNSVS_REPOSITORY: https://github.com/oatsu-gh/nnsvs
+  NNSVS_REF: 56c23952d722ff30187f29059de161dc71628c54
+  TORCH_VERSION: 2.16.0
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uv sync --locked
+      - run: uv run --no-sync pytest -v
+
+  model:
+    name: convert model to ONNX
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: model
+          key: model-${{ env.MODEL_RELEASE_TAG }}-${{ env.NNSVS_REF }}-torch${{ env.TORCH_VERSION }}-${{ hashFiles('convert_model_to_onnx.py', 'requirements_convert.txt') }}
+      - name: Download model
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$MODEL_RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern "$MODEL_RELEASE_ASSET" --dir "$RUNNER_TEMP"
+          unzip -q "$RUNNER_TEMP/$MODEL_RELEASE_ASSET" '*/model/*' -d "$RUNNER_TEMP/release"
+          mv "$RUNNER_TEMP"/release/*/model model
+      - if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Convert
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          git init -q nnsvs-master
+          git -C nnsvs-master fetch -q --depth 1 "$NNSVS_REPOSITORY" "$NNSVS_REF"
+          git -C nnsvs-master checkout -q FETCH_HEAD
+          pip install "torch==$TORCH_VERSION" --index-url https://download.pytorch.org/whl/cpu
+          pip install -r requirements_convert.txt
+          python convert_model_to_onnx.py
+          # ONNXに変換したので、pickle形式のモデルは配らない
+          find model -name '*.pth' -delete
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Check that the converted model reproduces the reference f0
+        env:
+          ENUPITCH_REQUIRE_MODEL: '1'
+        run: uv run --locked pytest -v tests/test_model.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: model
+          path: model
+          if-no-files-found: error
+          retention-days: 7
+
+  package:
+    name: build and test the zip
+    needs: [test, model]
+    runs-on: windows-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check that the tag matches the version in pyproject.toml
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: test "v$(grep -m1 '^version' pyproject.toml | cut -d'"' -f2)" = "$GITHUB_REF_NAME"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: model
+          path: model
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Build
+        run: uv run --no-project --python 3.14 prepare_enupitch_release.py
+      - name: Run the plugin from the zip
+        shell: bash
+        run: uv run --no-project --python 3.14 tests/e2e_package.py _release/*.zip
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: _release/*.zip
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package
+          path: _release/*.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+
+  release:
+    name: attach the zip to the release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: RELEASE_NOTES.md
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package
+      - name: Upload (the release stays a draft until you publish it)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft \
+              --verify-tag --title "EnuPitch $GITHUB_REF_NAME" --notes-file RELEASE_NOTES.md
+          fi
+          gh release upload "$GITHUB_REF_NAME" ./*.zip --repo "$GITHUB_REPOSITORY" --clobber
