@@ -32,13 +32,13 @@ CASES = {
 PBY_UNIT = 5  # 50cent
 # 同梱のPythonで実行する。ユーザーのsite-packagesを見に行かないことも確かめる。
 IMPORT_CHECK = '''
-import sys, numpy, scipy, onnxruntime, utaupy, yaml, jaconv, flet, colored_traceback
+import site, sys, numpy, scipy, onnxruntime, utaupy, yaml, jaconv, flet, colored_traceback
 sys.path.insert(0, "extensions")
 import enupitch_launcher_with_flet
 print(sys.version)
 print("numpy", numpy.__version__, "scipy", scipy.__version__,
       "onnxruntime", onnxruntime.__version__, "flet", flet.version.version)
-assert not any("Users" in p and "site-packages" in p for p in sys.path), sys.path
+assert site.getusersitepackages() not in sys.path, sys.path
 '''
 
 
