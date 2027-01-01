@@ -201,6 +201,11 @@ def main():
                            (args.model, 'model')):
         assert isdir(source)
         shutil.copytree(source, join(plugin_dir, target), ignore=ignore)
+    # モデルのフォルダに置いてある拡張機能を、このリポジトリの最新のものに更新する
+    name = 'flag_separator_for_enupitch.py'
+    for path in glob(join(plugin_dir, 'model', '*', '*', name)):
+        print('Updating', path)
+        shutil.copy2(join('extensions', name), path)
     copy_documents(plugin_dir)
 
     print('Creating enupitch.bat, plugin.txt and install.txt')
