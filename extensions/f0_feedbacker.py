@@ -39,7 +39,7 @@ FALL_REPAIR_MS = 200
 FALL_REPAIR_MIN = 2.5
 # 前のノートとつなぐ最初の区間の最短の長さ [ms]
 # 編集で音程が変わると、その差は最初の区間だけにかかるので、短すぎると急に動いてしまう。
-MIN_TRANSITION_MS = 50
+MIN_TRANSITION_MS = 25
 # 休符のあとのノートで、ピッチ曲線を何ms手前から書き始めるか
 LEAD_MS = 50
 
@@ -48,13 +48,13 @@ LEAD_MS = 50
 # (1 - この割合)より進んでいなければ j、どちらでもなければ S字とする。(直線は使わない)
 SHAPE_MIDDLE_RATIO = 0.6
 
-# とどまる区間の最短の長さ [ms]。前後の音高の動きの大きさで変える。
-# 区間の直前・直後の STAY_MIN_MS の間に STAY_FAST_MOVE [10cent] 以上動いていれば STAY_MIN_MS、
-# 動きが小さいほど長くして、最長で STAY_MAX_MS とする。
-# (速い動きの途中で止まるのは短くても歌い回し。ゆるやかな動きの途中は、長くとどまらない限り区間にしない)
+# とどまる区間の最短の長さ [ms]
 STAY_MIN_MS = 60
-STAY_MAX_MS = 1000
-STAY_FAST_MOVE = 10.0
+# とどまる区間とみなすには、その直前か直後に、区間の幅の STAY_MOVE_RATIO 倍以上の動きが必要。
+# 動きを見る範囲は区間と同じ長さで、最長 STAY_LOOK_MS。
+# (速い動きの途中で止まるのは短くても歌い回し。ゆるやかな動きの途中は、とどまる区間にしない)
+STAY_MOVE_RATIO = 2
+STAY_LOOK_MS = 200
 
 # ---- 表現の細かさ ----
 # 歌い回しとして残す動きの最小の大きさ [cent]。
@@ -500,9 +500,8 @@ def find_stays(times, pitch, width) -> list:
 
     音高の幅が width に収まる区間のうち、最も長いものから順に取り出す。
     区間の端は、音高が区間の中央値の近くにあるところまで縮める。
-    必要な長さは、区間の前後の動きが小さいほど長くする。
+    前後の動きに比べて、はっきり止まっているものだけを残す。
     """
-    step = max(1, int(round(STAY_MIN_MS / FRAME_PERIOD)))
     stays, ranges = [], [(0, len(pitch) - 1)]
     while ranges:
         first, last = ranges.pop()
@@ -520,10 +519,10 @@ def find_stays(times, pitch, width) -> list:
         near = np.flatnonzero(
             np.abs(pitch[i:j + 1] - np.median(pitch[i:j + 1])) <= width / 2)
         i, j = int(i + near[0]), int(i + near[-1])
-        # 前後の動き (行って戻る動きも数えるように、2点の差ではなく幅で測る)
-        move = max(np.ptp(pitch[max(i - step, 0):i + 1]), np.ptp(pitch[j:j + step + 1]), 1e-9)
-        if times[j] - times[i] >= np.clip(
-                STAY_MIN_MS * STAY_FAST_MOVE / move, STAY_MIN_MS, STAY_MAX_MS):
+        # 区間と同じ長さだけ前後を見て、どちらかが大きく動いていること
+        step = int(min(times[j] - times[i], STAY_LOOK_MS) / FRAME_PERIOD)
+        move = max(np.ptp(pitch[max(i - step, 0):i + 1]), np.ptp(pitch[j:j + step + 1]))
+        if times[j] - times[i] >= STAY_MIN_MS and move >= STAY_MOVE_RATIO * width:
             stays.append((i, j))
     return sorted(stays)
 
@@ -557,9 +556,7 @@ def place_points(grid, curve, borders, levels, first_anchor, joined, min_move, u
         # 前のノートとつなぐ最初の区間は、短くしすぎない
         earliest = t_first + (MIN_TRANSITION_MS if joined or k > 0 else MIN_INTERVAL)
         # 山と谷を優先する。継ぎ目のすぐあとにあるものは、捨てずに後ろへずらす
-        # (ずらす余地がない短いノートでは、そのままにする)
-        candidates = [(max(t, earliest) if earliest <= t_last - MIN_INTERVAL else t, y)
-                      for t, y in turns if t > t_first]
+        candidates = [(max(t, earliest), y) for t, y in turns if t > t_first]
         for i, j in stays:
             # とどまる高さは、ノートの高さ(か前のノートの高さ)に近ければ、それに合わせる
             height = float(np.median(curve[i:j + 1]))
