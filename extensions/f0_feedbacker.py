@@ -73,17 +73,16 @@ VIBRATO_MIN_PERIOD = 64
 VIBRATO_MAX_PERIOD = 250
 # 揺れの山と谷の間隔は一定ではないので、半周期ごとの長さにはこの割合までのずれを許す
 VIBRATO_PERIOD_TOLERANCE = 0.3
-# 揺れが止まってからノートの終わりまでが、周期のこの倍数より長いときは、ビブラートにしない。
-# (UTAUのビブラートは、必ずノートの終わりまで続くため)
-VIBRATO_MAX_END_GAP = 3.0
 # 揺れが何周期以上続いたらビブラートとみなすか
 VIBRATO_MIN_CYCLES = 2
 # ビブラートとみなす深さ(片側の振幅) [cent]。UTAUで指定できるのは 5 から 200
 VIBRATO_MIN_DEPTH = 5
 VIBRATO_MAX_DEPTH = 200
-# 揺れの大きさが、ほかの山や谷の何倍を超えたら、ビブラートの端とはみなさないか
+# 周期と大きさのそろった揺れとみなすのは、揺れの大きさがその中央値の何倍までか。(小さいほうは何分の1までか)
 # (ノートの最初のしゃくりや、次のノートへの移動を、ビブラートに含めないため)
 VIBRATO_MAX_SWING_RATIO = 1.8
+# そろった揺れの前後の、揺れ始めと揺れ終わりとみなすのは、揺れの大きさがその何倍以上のものか
+VIBRATO_MIN_SWING_RATIO = 0.2
 # 入と出の最短の長さ。周期に対する割合。
 # 0にすると、ビブラートの始まりと終わりで音高が不連続に跳ぶことがある。
 VIBRATO_MIN_FADE = 0.25
@@ -291,99 +290,93 @@ def significant_extrema(values, min_swing, with_ends=False) -> list:
 
 
 def find_oscillation(times, values):
-    """ノートの終わり側にある周期的な揺れを探す。
+    """周期と大きさのそろった揺れのうち、揺れの合計が最も大きいものを探す。
 
-    周期、揺れが安定した部分の山と谷の (時刻, 音高)、
-    揺れ始めからの山と谷の (時刻, 音高) を返す。
-    揺れがなければ None を返す。
+    山と谷の時刻、山と谷の間(半周期)ごとの揺れの大きさ、
+    半周期の長さがビブラートの範囲にあるかどうか、そろった範囲が山から始まるかどうか、
+    そろった範囲 (最初の半周期, 最後の半周期の次) を返す。なければ None。
     """
-    if len(values) < 5:
-        return None
     padded = np.pad(values, 2, mode='edge')
     smooth = np.convolve(padded, np.array([1, 4, 6, 4, 1]) / 16, mode='valid')
     extrema = significant_extrema(smooth, VIBRATO_MIN_DEPTH / 10)
-    if len(extrema) <= 2 * VIBRATO_MIN_CYCLES:
-        return None
-    t_ext, y_ext = times[extrema], smooth[extrema]
-    halves, swings = np.diff(t_ext), np.abs(np.diff(y_ext))
+    t_ext = times[extrema]
+    halves, swings = np.diff(t_ext), np.abs(np.diff(smooth[extrema])) / 2
     shortest = VIBRATO_MIN_PERIOD / 2 * (1 - VIBRATO_PERIOD_TOLERANCE)
     longest = VIBRATO_MAX_PERIOD / 2 * (1 + VIBRATO_PERIOD_TOLERANCE)
-    # UTAUのビブラートはノートの終わりまで続くので、ノートの終わりに近い揺れから順に調べる。
-    # 終わりの山(谷)から前へたどり、半周期と揺れの大きさがそろっている範囲をビブラートとする。
-    runs = []
-    for last in range(len(halves), 2 * VIBRATO_MIN_CYCLES - 1, -1):
-        first = last
-        while first > 0:
-            ref_half = np.median(halves[first - 1:last]) if first < last else halves[last - 1]
-            ref_swing = np.median(swings[first - 1:last]) if first < last else swings[last - 1]
-            if not shortest <= halves[first - 1] <= longest \
-                    or abs(halves[first - 1] - ref_half) > VIBRATO_PERIOD_TOLERANCE * ref_half \
-                    or swings[first - 1] > VIBRATO_MAX_SWING_RATIO * ref_swing:
+    in_range = (halves >= shortest) & (halves <= longest)
+    best, best_sum = None, 0
+    for first in range(len(halves)):
+        for last in range(first + 2 * VIBRATO_MIN_CYCLES, len(halves) + 1):
+            if not in_range[first:last].all():
                 break
-            first -= 1
-        if last - first >= 2 * VIBRATO_MIN_CYCLES:
-            period = 2 * (t_ext[last] - t_ext[first]) / (last - first)
-            # 揺れがノートの終わりよりずっと手前で止まるなら、ビブラートにはしない
-            if times[-1] - t_ext[last] <= VIBRATO_MAX_END_GAP * period:
-                runs.append((first, last))
-            break
-    if not runs:
+            half, swing = halves[first:last], swings[first:last]
+            if np.abs(half - np.median(half)).max() <= VIBRATO_PERIOD_TOLERANCE * np.median(half) \
+                    and swing.max() <= VIBRATO_MAX_SWING_RATIO * np.median(swing) \
+                    and swing.min() * VIBRATO_MAX_SWING_RATIO >= np.median(swing) \
+                    and swing.sum() >= best_sum:
+                best, best_sum = (first, last), swing.sum()
+    if best is None:
         return None
-    first, last = runs[0]
-    period = 2 * (t_ext[last] - t_ext[first]) / (last - first)
-    # 揺れが安定するまでの、周期や大きさがそろわない部分。ここにも同じビブラートをかける。
-    onset = first
-    ref_swing = np.median(swings[first:last])
-    while onset > 0 and shortest <= halves[onset - 1] <= longest \
-            and swings[onset - 1] <= VIBRATO_MAX_SWING_RATIO * ref_swing:
-        onset -= 1
-    return float(period), (t_ext[first:last + 1], y_ext[first:last + 1]), \
-        (t_ext[onset:last + 1], y_ext[onset:last + 1])
+    first, last = best
+    peak_first = bool(smooth[extrema[first]] > smooth[extrema[first + 1]])
+    return t_ext, swings, in_range, peak_first, best
 
 
 def rule_vibrato(times, values, start, end):
     """ノート1つぶんの音高の揺れからVBRの値を決める。揺れがなければ None。
 
-    周期: 山と谷の間隔の平均の2倍
-    深さ: 隣り合う山と谷の高さの差の半分。大きいほうから数えて1/4の位置の値
-    長さ: 最初の山(谷)の1/4周期前から、ノートの終わりまで
+    周期と大きさのそろった揺れが2周期以上続くところを探し、その前後の、大きさの近い揺れも含める。
+    深さ: そろった部分の、隣り合う山と谷の高さの差の半分の中央値
+    長さ: 揺れ始めから、ノートの終わりまで
     入・出: 揺れが深さの VIBRATO_FULL_RATIO 倍に達するまでと、それを下回ってから
-    位相: 山と谷の時刻に合わせる
+    周期・位相: そろった部分の山と谷の時刻に合わせる
+
+    UTAUのビブラートは必ずノートの終わりまで続くので、
+    揺れが終わってからノートの終わりまでが、揺れの続いた長さより長いときは、ビブラートにしない。
     """
     length = end - start
     found = find_oscillation(times, values) \
         if length >= VIBRATO_MIN_CYCLES * VIBRATO_MIN_PERIOD else None
     if found is None:
         return None
-    period, (t_stable, y_stable), (t_ext, y_ext) = found
-    t_onset = t_ext[0]
+    t_ext, swings, in_range, peak_first, (first, last) = found
+    typical = np.median(swings[first:last])
+    depth = round(float(typical) * 10)
+    period = 2 * (t_ext[last] - t_ext[first]) / (last - first)
     period = min(max(round(period), VIBRATO_MIN_PERIOD), VIBRATO_MAX_PERIOD)
-    # 周期・深さ・位相は、揺れが安定した部分から決める。
-    # 揺れ始めてから安定するまでの部分にも、同じビブラートをかける。
-    depth = round(float(np.percentile(np.abs(np.diff(y_stable)) / 2, 75)) * 10)
-    swings = np.abs(np.diff(y_ext)) / 2
-    begin = max(start, t_onset - period / 4)
-    span = end - begin
-    ratio = min(100, max(1, round(100 * span / length)))
+    # そろった部分の前後にある、大きさの近い揺れ。ここが「入」と「出」になる
+    similar = in_range & (swings >= VIBRATO_MIN_SWING_RATIO * typical) \
+        & (swings <= VIBRATO_MAX_SWING_RATIO * typical)
+    onset, offset = first, last
+    while onset > 0 and similar[onset - 1]:
+        onset -= 1
+    while offset < len(swings) and similar[offset]:
+        offset += 1
+    begin = max(start, t_ext[onset] - period / 4)
+    ratio = min(100, max(1, round(100 * (end - begin) / length)))
     span = length * ratio / 100
     begin = end - span
     if not VIBRATO_MIN_DEPTH <= depth <= VIBRATO_MAX_DEPTH \
-            or span < VIBRATO_MIN_CYCLES * period:
+            or span < VIBRATO_MIN_CYCLES * period \
+            or end - t_ext[offset] > t_ext[offset] - t_ext[onset]:
         return None
     # 揺れが十分に大きい範囲。その手前が「入」、後ろが「出」
-    full = np.flatnonzero(swings >= VIBRATO_FULL_RATIO * depth / 10)
-    t_full_start = t_ext[full[0]] if full[0] > 0 else begin
+    enough = swings >= VIBRATO_FULL_RATIO * depth / 10
+    full_end = last
+    while full_end < offset and enough[full_end]:
+        full_end += 1
+    full = np.flatnonzero(enough[onset:full_end]) + onset
+    t_full_start = t_ext[full[0]] if full[0] > onset else begin
     t_full_end = t_ext[full[-1] + 1]
     shortest = min(50, int(np.ceil(100 * VIBRATO_MIN_FADE * period / span)))
     fade_in = min(max(round(100 * (t_full_start - begin) / span), shortest), 100 - shortest)
     fade_out = min(max(round(100 * (end - t_full_end) / span), shortest), 100 - fade_in)
     # 山は sin の位相が 1/4、谷は 3/4 のところにくる
-    first = 0.25 if y_stable[0] > y_stable[1] else 0.75
-    turns = (t_stable - begin) / period - first - np.arange(len(t_stable)) / 2
+    t_run = t_ext[first:last + 1]
+    turns = (t_run - begin) / period - (0.25 if peak_first else 0.75) - np.arange(len(t_run)) / 2
     # 位相は周期的なので、平均する前に最初の値の近くにそろえる
     turns = turns[0] + (turns - turns[0] + 0.5) % 1 - 0.5
-    phase = round(float(np.mean(turns)) * 100)
-    return [ratio, period, depth, fade_in, fade_out, phase, 0]
+    return [ratio, period, depth, fade_in, fade_out, round(float(np.mean(turns)) * 100) % 100, 0]
 
 
 def is_rest(note) -> bool:

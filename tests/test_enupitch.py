@@ -330,8 +330,8 @@ def test_rule_shape_follows_curve():
     assert fb.rule_shape(np.zeros(len(t)), t, (0.0, 0.0), (200.0, 0.0)) == ''
 
 
-def test_vibrato_is_taken_from_end_of_note():
-    """ノートの終わり側の揺れだけをビブラートにし、手前の不規則な揺れは含めないこと"""
+def test_vibrato_is_taken_from_regular_part():
+    """周期のそろった揺れだけをビブラートにし、手前の不規則な揺れは含めないこと"""
     t = np.arange(0, 2005, 5.0)
     tail = fb.utau_vibrato(t, 2000, [40, 150, 30, 10, 10, 0, 0])
     # 前半に、周期のそろわない揺れを足す
@@ -339,9 +339,39 @@ def test_vibrato_is_taken_from_end_of_note():
     vbr = fb.rule_vibrato(t, tail + head, 0, 2000)
     if True:
         assert vbr is not None and 30 <= vbr[0] <= 50 and abs(vbr[1] - 150) <= 10
-    # 揺れがノートの終わりよりずっと手前で止まるときは、ビブラートにしない
-    early = np.where(t < 1000, 3 * np.sin(2 * np.pi * t / 150), 0)
+    # 揺れが止まってからノートの終わりまでのほうが長いときは、ビブラートにしない
+    early = np.where(t < 900, 3 * np.sin(2 * np.pi * t / 150), 0)
     assert fb.rule_vibrato(t, early, 0, 2000) is None
+
+
+def test_vibrato_fading_from_note_start():
+    """ノートの頭から始まって弱まっていく揺れも、出の長いビブラートにすること"""
+    t = np.arange(0, 2005, 5.0)
+    wave = 2 * np.clip(1 - (t - 300) / 1400, 0, 1) * np.sin(2 * np.pi * t / 170) * (t >= 85)
+    vbr = fb.rule_vibrato(t, wave, 0, 2000)
+    assert vbr is not None and vbr[0] >= 90 and abs(vbr[1] - 170) <= 3
+    assert 10 <= vbr[2] <= 20 and vbr[3] <= 10 and vbr[4] >= 50
+    assert np.sqrt(np.mean((fb.utau_vibrato(t, 2000, vbr) - wave) ** 2)) < 0.5
+
+
+def test_move_to_next_note_is_not_vibrato():
+    """次のノートへ移るときの大きな動きを、ビブラートの深さに取り込まないこと"""
+    t = np.arange(0, 2005, 5.0)
+    small = 0.6 * np.sin(2 * np.pi * t / 170) * (t > 300)
+    move = np.where(t > 1700, 8 * np.sin(2 * np.pi * (t - 1700) / 180), 0)
+    vbr = fb.rule_vibrato(t, small + move, 0, 2000)
+    assert vbr is None or vbr[2] <= 10
+
+
+def test_vibrato_period_and_phase():
+    """周期と位相が、山と谷の時刻から決まること"""
+    t = np.arange(0, 1505, 5.0)
+    for period in (90, 133, 171, 240):
+        truth = [70, period, 30, 20, 20, 37, 0]
+        vbr = fb.rule_vibrato(t, fb.utau_vibrato(t, 1500, truth), 0, 1500)
+        assert vbr is not None and abs(vbr[1] - period) <= 0.05 * period
+        error = fb.utau_vibrato(t, 1500, vbr) - fb.utau_vibrato(t, 1500, truth)
+        assert np.sqrt(np.mean(error ** 2)) < 1.0
 
 
 def write_single_note(tmp_path, wave, unit=None, length=1920):
