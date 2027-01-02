@@ -139,7 +139,7 @@ def test_feedback_format(feedback):
     for previous, note in zip(ust.notes[:-1], ust.notes[1:]):
         if fb.is_rest(note):
             continue
-        assert len(note.pbw) == len(note.pby) == len(note.pbm)
+        assert len(note.pbw) == len(note.pby) == len(note.pbm or note.pbw)
         assert min(note.pbw) >= 0
         assert all(y * 10 % fb.PBY_UNIT_CENT == 0 for y in note.pby + [note.pbs[1]])
         assert note.pby[-1] == 0
@@ -343,3 +343,73 @@ def test_point_is_added_where_pitch_settles():
     # 2点の間をずっと動いているときは足さない
     points = [(100.0, 0.0), (180.0, 20.0)]
     assert fb.add_knee_points(points, pitch, t) == points
+
+
+def make_vibrato_curve(length=1500.0):
+    """後半にビブラートのかかった、1ノートぶんの音高を返す。"""
+    t = np.arange(0, length + 5, 5.0)
+    vbr = [60, 180, 40, 20, 20, 30, 0]
+    return t, fb.utau_vibrato(t, length, vbr), vbr
+
+
+def test_rule_vibrato_reads_parameters_from_extrema():
+    """ルールベースでも、揺れの山と谷からVBRの値が決まること"""
+    t, pitch, truth = make_vibrato_curve()
+    vbr = fb.rule_vibrato(t, pitch, 0, 1500)
+    assert vbr is not None and vbr[6] == 0
+    assert abs(vbr[1] - truth[1]) <= 10  # 周期
+    assert abs(vbr[2] - truth[2]) <= 8  # 深さ
+    assert abs(vbr[0] - truth[0]) <= 8  # 長さ
+    error = fb.utau_vibrato(t, 1500, vbr) - pitch
+    assert np.sqrt(np.mean(error ** 2)) < 1.5  # 15cent
+    # 揺れのない音高には付けない
+    assert fb.rule_vibrato(t, np.zeros(len(t)), 0, 1500) is None
+
+
+def test_rule_shape_follows_curve():
+    """ルールベースの形状は、区間の途中の音高から決まること"""
+    t = np.arange(0, 205, 5.0)
+    for shape, func in fb.PITCH_SHAPES.items():
+        assert fb.rule_shape(10 * func(t / 200), t, (0.0, 0.0), (200.0, 10.0)) == shape
+    assert fb.rule_shape(np.zeros(len(t)), t, (0.0, 0.0), (200.0, 0.0)) == ''
+
+
+def test_fit_heights_and_times_reduce_error():
+    """フィッティングで、ずれた点の高さと時刻が元の曲線に合う位置へ動くこと"""
+    t = np.arange(0, 1005, 5.0)
+    truth = [(0.0, 0.0), (300.0, 20.0), (600.0, -10.0), (1000.0, 0.0)]
+    shapes = ['', '', '']
+    pitch = fb.draw_segments(t, truth, shapes)
+    moved = [(0.0, 0.0), (310.0, 15.0), (590.0, -5.0), (1000.0, 0.0)]
+    fitted = fb.fit_heights(fb.fit_times(moved, shapes, pitch, t), shapes, pitch, t)
+    assert [y for _, y in fitted] == [y for _, y in truth]
+    assert all(abs(a[0] - b[0]) < abs(m[0] - b[0])
+               for a, b, m in zip(fitted[1:-1], truth[1:-1], moved[1:-1]))
+    assert fitted[0] == truth[0] and fitted[-1] == truth[-1]
+
+
+@pytest.mark.parametrize('mode', fb.MODES)
+def test_both_modes_write_valid_pitch(tmp_path, mode):
+    """どちらの決め方でも、UTAUが読める形でピッチとビブラートを書き込むこと"""
+    t, wave, _ = make_vibrato_curve(1500.0)
+    times = np.arange(0, 3005, 5.0)
+    pitch = np.where(times < 1500, 0.0, 20.0)
+    pitch[times < 1500] += wave[:np.sum(times < 1500)]
+    ust = utaupy.utauplugin.load(
+        make_plugin(tmp_path / 'in.tmp', [('あ', 1440, 69), ('あ', 1440, 71)]))
+    fb.write_pitch(ust, pitch, times, mode)
+    for note in ust.notes:
+        assert len(note.pbw) == len(note.pby) == len(note.pbm or note.pbw)
+        assert all(w >= fb.MIN_INTERVAL for w in note.pbw)
+        assert all(y == fb.round_pitch(y) for y in note.pby) and note.pby[-1] == 0
+    assert ust.notes[0].get('VBR') not in (None, '', fb.NO_VIBRATO)
+
+
+def test_mode_is_read_from_temp_dir(tmp_path):
+    """画面で選んだ決め方を、一時フォルダのファイルから読むこと"""
+    path_ust = str(tmp_path / 'temp.ust')
+    assert fb.read_mode(path_ust) == fb.DEFAULT_MODE
+    (tmp_path / fb.MODE_FILE).write_text('rule', encoding='utf-8')
+    assert fb.read_mode(path_ust) == 'rule'
+    with pytest.raises(ValueError):
+        fb.check_mode('unknown')

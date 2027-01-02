@@ -11,6 +11,7 @@ f0の周期的な揺れは、UTAUのビブラート(VBR)で再現する。
 ピッチ点は、ビブラートを差し引いたなだらかな曲線だけを表す。
 """
 from argparse import ArgumentParser
+from os.path import dirname, isfile, join
 
 import numpy as np
 import utaupy
@@ -42,6 +43,27 @@ MIN_TRANSITION_MS = 50
 # 休符のあとのノートで、ピッチ曲線を何ms手前から書き始めるか
 LEAD_MS = 50
 
+# フィッティングで、ピッチ点を足すかどうかを決める誤差 [cent]。
+# 元のf0からこれより離れる区間に点を足す。
+REFINE_TOLERANCE = 40
+# フィッティングで、ピッチ点の時刻を1回の計算で動かす量の上限 [ms] と、計算の回数
+TIME_FIT_MAX_SHIFT = 15
+TIME_FIT_ITERATIONS = 2
+# ルールベースでピッチ曲線の形状を決めるときのしきい値。
+# 区間の中央で、2点の高さの差のうちこの割合を超えて進んでいれば r、
+# (1 - この割合)より進んでいなければ j とする。
+SHAPE_MIDDLE_RATIO = 0.6
+# 区間の 1/4 から 3/4 の間に進む割合がこれを超えるなら S字、超えないなら直線とする。
+SHAPE_STEEP_RATIO = 0.6
+
+# ---- ピッチ点の決め方 ----
+# 'rule': 決まった手順だけで、ピッチ点・曲線の形状・ビブラートを決める。速い。
+# 'fit' : 元のf0との誤差が小さくなるように、時刻・高さ・形状・ビブラートを計算で合わせる。
+MODES = ('rule', 'fit')
+DEFAULT_MODE = 'fit'
+# 実行時の設定を書いたファイルの名前 (enupitch_launcher_with_flet.py が一時フォルダに作る)
+MODE_FILE = 'enupitch_pitch_mode.txt'
+
 # ---- ビブラート ----
 # ビブラートとみなす揺れの周期 [ms]。125ms = 8Hz, 250ms = 4Hz
 VIBRATO_MIN_PERIOD = 125
@@ -59,6 +81,8 @@ VIBRATO_MAX_SWING_RATIO = 1.8
 # 入と出の最短の長さ。周期に対する割合。
 # 0にすると、ビブラートの始まりと終わりで音高が不連続に跳ぶことがある。
 VIBRATO_MIN_FADE = 0.25
+# ルールベースで、揺れの大きさが深さのこの割合に達するまでを「入」、下回ってからを「出」とする
+VIBRATO_FULL_RATIO = 0.8
 # 揺れのうち、VBRで再現できずに残る割合(二乗和)がこれを超えるなら、ビブラートにしない
 VIBRATO_MAX_RESIDUAL = 0.5
 # ピッチ点だけで表すときに比べて、元のf0との誤差(RMS)がこれより大きく増えるなら、
@@ -231,6 +255,131 @@ def choose_shape(pitch, times, start, end) -> str:
     return min(errors, key=errors.get)
 
 
+def rule_shape(pitch, times, start, end) -> str:
+    """2点 (時刻, 音高) をつなぐ曲線の形状を、区間の 1/4, 1/2, 3/4 の位置の音高から決める。
+
+    中央で半分より先に進んでいれば r (はじめが急)、進んでいなければ j (終わりが急)。
+    どちらでもなければ、中ほどが急なら S字、そうでなければ直線。
+    """
+    (t_start, y_start), (t_end, y_end) = start, end
+    if y_start == y_end or t_end - t_start < 2 * FRAME_PERIOD:
+        return ''
+    quarter = (t_end - t_start) / 4
+    progress = (np.interp(t_start + quarter * np.arange(1, 4), times, pitch) - y_start) \
+        / (y_end - y_start)
+    if progress[1] > SHAPE_MIDDLE_RATIO:
+        return 'r'
+    if progress[1] < 1 - SHAPE_MIDDLE_RATIO:
+        return 'j'
+    return '' if progress[2] - progress[0] > SHAPE_STEEP_RATIO else 's'
+
+
+def refine_points(points, pitch, times, min_first=MIN_INTERVAL) -> list:
+    """元の音高から大きく外れる区間に、ピッチ点を足す。
+
+    min_first: 最初の点と2番目の点の最小間隔[ms]
+    """
+    points = list(points)
+    limit = REFINE_TOLERANCE / 10
+    for _ in range(100):
+        worst = None
+        for i, (start, end) in enumerate(zip(points[:-1], points[1:])):
+            low = start[0] + (min_first if i == 0 else MIN_INTERVAL)
+            high = end[0] - MIN_INTERVAL
+            inside = np.flatnonzero((times >= start[0]) & (times < end[0]))
+            if high < low or len(inside) == 0:
+                continue
+            x = (times[inside] - start[0]) / (end[0] - start[0])
+            error = min(
+                (start[1] + (end[1] - start[1]) * func(x) - pitch[inside]
+                 for func in PITCH_SHAPES.values()),
+                key=lambda e: float(np.sum(e ** 2)))
+            k = int(np.argmax(np.abs(error)))
+            if abs(error[k]) > limit and (worst is None or abs(error[k]) > worst[0]):
+                t = float(np.clip(times[inside[k]], low, high))
+                worst = (abs(error[k]), i, (t, round_pitch(np.interp(t, times, pitch))))
+        if worst is None:
+            break
+        points.insert(worst[1] + 1, worst[2])
+    return points
+
+
+def draw_segments(times, points, shapes):
+    """1ノートぶんのピッチ点をつないだ曲線を返す。(最初の点から最後の点の手前まで)"""
+    result = np.zeros(len(times))
+    for (t0, y0), (t1, y1), shape in zip(points[:-1], points[1:], shapes):
+        inside = (times >= t0) & (times < t1)
+        result[inside] = y0 + (y1 - y0) * PITCH_SHAPES[shape]((times[inside] - t0) / (t1 - t0))
+    return result
+
+
+def fit_times(points, shapes, pitch, times, min_first=MIN_INTERVAL) -> list:
+    """ピッチ点の時刻を、元の音高に合うように計算で動かす。(両端の点は動かさない)
+
+    曲線の形状の式は決まっているので、点の時刻を少し動かしたときに曲線がどう変わるかがわかる。
+    それを使って、誤差が最も小さくなる動かし方を、連立一次方程式として一度に解く。
+    """
+    if len(points) < 3:
+        return points
+    inside = (times >= points[0][0]) & (times < points[-1][0])
+    t = times[inside]
+    residual = pitch[inside] - draw_segments(t, points, shapes)
+    slopes = np.zeros((len(t), len(points) - 2))
+    for k in range(1, len(points) - 1):
+        later = points[:k] + [(points[k][0] + 1, points[k][1])] + points[k + 1:]
+        earlier = points[:k] + [(points[k][0] - 1, points[k][1])] + points[k + 1:]
+        slopes[:, k - 1] = (draw_segments(t, later, shapes)
+                            - draw_segments(t, earlier, shapes)) / 2
+    shifts = np.linalg.lstsq(slopes, residual, rcond=None)[0]
+    shifts = np.clip(shifts, -TIME_FIT_MAX_SHIFT, TIME_FIT_MAX_SHIFT)
+    result = [points[0]]
+    for k in range(1, len(points) - 1):
+        # 前後の点との最小間隔を守る。後ろの点もこのあと動くので、そのぶん余裕をみる
+        low = result[-1][0] + (min_first if k == 1 else MIN_INTERVAL)
+        high = points[k + 1][0] - MIN_INTERVAL \
+            - (TIME_FIT_MAX_SHIFT if k + 1 < len(points) - 1 else 0)
+        moved = float(np.clip(points[k][0] + shifts[k - 1], low, high)) \
+            if high >= low else points[k][0]
+        result.append((moved, points[k][1]))
+    return result + [points[-1]]
+
+
+def fit_heights(points, shapes, pitch, times) -> list:
+    """ピッチ点の高さを、元の音高に最も合うように計算で決める。(両端の点は動かさない)
+
+    点の時刻と曲線の形状が決まっていれば、曲線は各点の高さの一次式になるので、
+    誤差が最も小さくなる高さは、連立一次方程式を解けば求まる。
+    """
+    if len(points) < 3:
+        return points
+    inside = (times >= points[0][0]) & (times < points[-1][0])
+    t = times[inside]
+    weights = np.zeros((len(t), len(points)))
+    for k, ((t0, _), (t1, _), shape) in enumerate(zip(points[:-1], points[1:], shapes)):
+        part = (t >= t0) & (t < t1)
+        ratio = PITCH_SHAPES[shape]((t[part] - t0) / (t1 - t0))
+        weights[part, k] = 1 - ratio
+        weights[part, k + 1] = ratio
+    target = pitch[inside] - weights[:, 0] * points[0][1] - weights[:, -1] * points[-1][1]
+    heights = np.linalg.lstsq(weights[:, 1:-1], target, rcond=None)[0]
+    return [points[0]] + [(t, round_pitch(y)) for (t, _), y in zip(points[1:-1], heights)] \
+        + [points[-1]]
+
+
+def fit_points(points, pitch, times, min_first=MIN_INTERVAL):
+    """ピッチ点の時刻・高さと曲線の形状を、元の音高に合わせる。点と形状のリストを返す。"""
+    def shapes_of(points):
+        return [choose_shape(pitch, times, p0, p1) for p0, p1 in zip(points[:-1], points[1:])]
+
+    points = refine_points(points, pitch, times, min_first)
+    shapes = shapes_of(points)
+    for _ in range(TIME_FIT_ITERATIONS):
+        points = fit_times(points, shapes, pitch, times, min_first)
+        shapes = shapes_of(points)
+    points = fit_heights(points, shapes, pitch, times)
+    return points, shapes_of(points)
+
+
 def thin_points(points) -> list:
     """両隣の点を結ぶ直線の近くにあるピッチ点を、ずれの小さいものから順に取り除く。
 
@@ -349,7 +498,8 @@ def find_oscillation(times, values):
     """周期的な揺れを探す。
 
     揺れの成分(揺れていないところは0)、その信頼度(0か1)、
-    最も長く続く揺れの (開始時刻, 終了時刻, 周期) を返す。揺れがなければ None を返す。
+    最も長く続く揺れの (開始時刻, 終了時刻, 周期)、その揺れの山と谷の (時刻, 音高) を返す。
+    揺れがなければ None を返す。
     """
     if len(values) < 5:
         return None
@@ -396,7 +546,8 @@ def find_oscillation(times, values):
         weight[(times >= t_run[0] - quarter) & (times <= t_run[-1] + quarter) & ~inside] = 0
     first, last = max(runs, key=lambda run: t_ext[run[1]] - t_ext[run[0]])
     period = 2 * (t_ext[last] - t_ext[first]) / (last - first)
-    return oscillation, weight, (float(t_ext[first]), float(t_ext[last]), float(period))
+    return oscillation, weight, (float(t_ext[first]), float(t_ext[last]), float(period)), \
+        (t_ext[first:last + 1], y_ext[first:last + 1])
 
 
 def fit_vibrato(times, values, start, end):
@@ -410,7 +561,7 @@ def fit_vibrato(times, values, start, end):
         if length >= VIBRATO_MIN_CYCLES * VIBRATO_MIN_PERIOD else None
     if found is None:
         return None
-    oscillation, weight, (t_first, t_last, period) = found
+    oscillation, weight, (t_first, _, period), _ = found
     t_note = times - start
     energy = float(np.sum(oscillation ** 2))
 
@@ -478,6 +629,48 @@ def fit_vibrato(times, values, start, end):
     return vbr
 
 
+def rule_vibrato(times, values, start, end):
+    """ノート1つぶんの音高の揺れから、決まった手順でVBRの値を決める。揺れがなければ None。
+
+    周期: 山と谷の間隔の平均の2倍
+    深さ: 隣り合う山と谷の高さの差の半分。大きいほうから数えて1/4の位置の値
+    長さ: 最初の山(谷)の1/4周期前から、ノートの終わりまで
+    入・出: 揺れが深さの VIBRATO_FULL_RATIO 倍に達するまでと、それを下回ってから
+    位相: 山と谷の時刻に合わせる
+    """
+    length = end - start
+    found = find_oscillation(times, values) \
+        if length >= VIBRATO_MIN_CYCLES * VIBRATO_MIN_PERIOD else None
+    if found is None:
+        return None
+    _, _, (t_first, _, period), (t_ext, y_ext) = found
+    period = min(max(round(period), VIBRATO_MIN_PERIOD), VIBRATO_MAX_PERIOD)
+    swings = np.abs(np.diff(y_ext)) / 2
+    depth = round(float(np.percentile(swings, 75)) * 10)
+    begin = max(start, t_first - period / 4)
+    span = end - begin
+    ratio = min(100, max(1, round(100 * span / length)))
+    span = length * ratio / 100
+    begin = end - span
+    if not VIBRATO_MIN_DEPTH <= depth <= VIBRATO_MAX_DEPTH \
+            or span < VIBRATO_MIN_CYCLES * period:
+        return None
+    # 揺れが十分に大きい範囲。その手前が「入」、後ろが「出」
+    full = np.flatnonzero(swings >= VIBRATO_FULL_RATIO * depth / 10)
+    t_full_start = t_ext[full[0]] if full[0] > 0 else begin
+    t_full_end = t_ext[full[-1] + 1]
+    shortest = min(50, int(np.ceil(100 * VIBRATO_MIN_FADE * period / span)))
+    fade_in = min(max(round(100 * (t_full_start - begin) / span), shortest), 100 - shortest)
+    fade_out = min(max(round(100 * (end - t_full_end) / span), shortest), 100 - fade_in)
+    # 山は sin の位相が 1/4、谷は 3/4 のところにくる
+    first = 0.25 if y_ext[0] > y_ext[1] else 0.75
+    turns = (t_ext - begin) / period - first - np.arange(len(t_ext)) / 2
+    # 位相は周期的なので、平均する前に最初の値の近くにそろえる
+    turns = turns[0] + (turns - turns[0] + 0.5) % 1 - 0.5
+    phase = round(float(np.mean(turns)) * 100)
+    return [ratio, period, depth, fade_in, fade_out, phase, 0]
+
+
 def is_rest(note) -> bool:
     """休符かどうか"""
     return 'R' in note.lyric or note.lyric.strip(' 　') in ('', '-')
@@ -509,7 +702,7 @@ def note_level(note) -> float:
     return 10.0 * (note.notenum - 69)
 
 
-def write_phrase(notes, start, pitch, times, lead, previous_level=None):
+def write_phrase(notes, start, pitch, times, lead, previous_level=None, mode=None):
     """休符を挟まずに続くノートにピッチ点を登録する。
 
     UTAUは、前のノートのピッチに、次のノートのピッチ曲線を差分として足す。
@@ -523,7 +716,9 @@ def write_phrase(notes, start, pitch, times, lead, previous_level=None):
     start: 最初のノートの開始時刻[ms]
     lead: 最初のノートの曲線を何ms手前から書き始めるか
     previous_level: 選択範囲の直前に歌詞のあるノートがあるとき、その高さ
+    mode: ピッチ点の決め方。'rule' か 'fit'
     """
+    fit = check_mode(mode) == 'fit'
     # ノートの境界の時刻。累積で計算するので丸め誤差がたまらない。
     borders = start + np.cumsum([0.0] + [note.length_ms for note in notes])
     levels = [note_level(note) for note in notes]
@@ -543,7 +738,8 @@ def write_phrase(notes, start, pitch, times, lead, previous_level=None):
     vibratos = []
     for t0, t1 in zip(borders[:-1], borders[1:]):
         inside = (grid >= t0) & (grid <= t1)
-        vibratos.append(fit_vibrato(grid[inside], curve[inside], t0, t1))
+        vibratos.append((fit_vibrato if fit else rule_vibrato)(
+            grid[inside], curve[inside], t0, t1))
 
     def plan(vibratos):
         """ビブラートを差し引いた曲線にピッチ点を置き、ノートごとの誤差も返す。"""
@@ -552,15 +748,18 @@ def write_phrase(notes, start, pitch, times, lead, previous_level=None):
             if vbr is not None:
                 wave += utau_vibrato(grid - t0, length, vbr)
         points, shapes = place_points(
-            grid, curve - wave, borders, levels, first_anchor, previous_level is not None)
+            grid, curve - wave, borders, levels, first_anchor, previous_level is not None, fit)
         error = draw_points(grid, points, shapes) + wave - curve
         # 極端に短いノートには、f0のフレームが1つも入らないことがある
         errors = [float(np.mean(np.append(error[(grid >= t0) & (grid <= t1)], 0) ** 2))
                   for t0, t1 in zip(borders[:-1], borders[1:])]
         return points, shapes, errors
 
-    points, shapes, errors = plan([None] * len(notes))
-    if any(vbr is not None for vbr in vibratos):
+    if not fit:
+        points, shapes, _ = plan(vibratos)
+    else:
+        points, shapes, errors = plan([None] * len(notes))
+    if fit and any(vbr is not None for vbr in vibratos):
         # ビブラートにすると元のf0から遠ざかるノートは、ピッチ点だけで表す
         worse = np.sqrt(plan(vibratos)[2]) > np.sqrt(errors) + VIBRATO_MAX_WORSENING / 10
         vibratos = [None if bad else vbr for vbr, bad in zip(vibratos, worse)]
@@ -579,11 +778,12 @@ def write_phrase(notes, start, pitch, times, lead, previous_level=None):
         write_vibrato(note, vibratos[i])
 
 
-def place_points(grid, curve, borders, levels, first_anchor, joined):
+def place_points(grid, curve, borders, levels, first_anchor, joined, fit=False):
     """曲線を表すピッチ点を選ぶ。
 
     ノートごとの、点 (時刻, 音高) のリストと、点の間の曲線の形状のリストを返す。
     joined: 最初のノートが、その前のノートとつながっているか
+    fit: 点の時刻・高さと曲線の形状を、元の音高に合わせて計算するか
     """
     # ノートの曲線どうしの継ぎ目。必ずノート本来の高さを通るようにする。
     anchors = first_anchor + [
@@ -604,11 +804,15 @@ def place_points(grid, curve, borders, levels, first_anchor, joined):
             [p for p in candidates
              if not (joined or i > 0) or p[0] >= anchors[i][0] + MIN_TRANSITION_MS])
         points = thin_points(points)
-        points = drop_flat_points(add_knee_points(
-            points, curve, grid, MIN_TRANSITION_MS if joined or i > 0 else MIN_INTERVAL))
+        min_first = MIN_TRANSITION_MS if joined or i > 0 else MIN_INTERVAL
+        points = drop_flat_points(add_knee_points(points, curve, grid, min_first))
+        if fit:
+            points, shapes = fit_points(points, curve, grid, min_first)
+        else:
+            shapes = [rule_shape(curve, grid, p0, p1)
+                      for p0, p1 in zip(points[:-1], points[1:])]
         all_points.append(points)
-        all_shapes.append([choose_shape(curve, grid, p0, p1)
-                           for p0, p1 in zip(points[:-1], points[1:])])
+        all_shapes.append(shapes)
     return all_points, all_shapes
 
 
@@ -624,7 +828,24 @@ def draw_points(grid, all_points, all_shapes):
     return result
 
 
-def write_pitch(ust, pitch, times):
+def check_mode(mode) -> str:
+    """ピッチ点の決め方の名前を確かめて返す。None のときは既定値を返す。"""
+    mode = DEFAULT_MODE if mode is None else str(mode).strip().lower()
+    if mode not in MODES:
+        raise ValueError(f'ピッチ点の決め方は {MODES} のどれかで指定してください。({mode})')
+    return mode
+
+
+def read_mode(path_ust) -> str:
+    """実行時に選ばれたピッチ点の決め方を、一時フォルダの設定ファイルから読む。"""
+    path = join(dirname(path_ust), MODE_FILE) if path_ust else ''
+    if not isfile(path):
+        return DEFAULT_MODE
+    with open(path, encoding='utf-8') as f:
+        return check_mode(f.read())
+
+
+def write_pitch(ust, pitch, times, mode=None):
     """曲全体のピッチ点を登録する。"""
     notes = ust.notes
     borders = np.cumsum([0.0] + [note.length_ms for note in notes])
@@ -644,17 +865,20 @@ def write_pitch(ust, pitch, times):
             lead = max(1, min(LEAD_MS, int(previous.length_ms / 2)))
             if not is_rest(previous):
                 previous_level = note_level(previous)
-        write_phrase(notes[i:end], borders[i], pitch, times, lead, previous_level)
+        write_phrase(notes[i:end], borders[i], pitch, times, lead, previous_level, mode)
         i = end
 
 
-def main(path_f0, path_plugin):
+def main(path_f0, path_plugin, mode=None):
     """f0をUTAUのピッチに変換して、プラグイン用一時ファイルを上書きする。
+
+    mode: ピッチ点の決め方。'rule' (ルールベース) か 'fit' (フィッティング)
     """
+    mode = check_mode(mode)
     ust = utaupy.utauplugin.load(path_plugin)
     pitch, times = load_f0(path_f0)
-    print('各ノートにピッチ点を登録します。')
-    write_pitch(ust, pitch, times)
+    print(f'各ノートにピッチ点を登録します。(mode: {mode})')
+    write_pitch(ust, pitch, times, mode)
     print('TMPファイルを上書きします。')
     ust.write(path_plugin)
     print('完了しました。')
@@ -665,7 +889,9 @@ if __name__ == '__main__':
     parser = ArgumentParser()
     parser.add_argument('--f0', help='f0.csvのパス')
     parser.add_argument('--feedback', help='UTAUにフィードバックするために上書きするtmpファイル')
+    parser.add_argument('--ust', help='一時フォルダにあるUSTファイルのパス')
+    parser.add_argument('--mode', choices=MODES, help='ピッチ点の決め方 (指定しなければ画面で選んだもの)')
     # 使わない引数は無視
     args, _ = parser.parse_known_args()
     # 実行引数を渡して処理
-    main(args.f0, args.feedback)
+    main(args.f0, args.feedback, args.mode or read_mode(args.ust))
