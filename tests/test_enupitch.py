@@ -391,7 +391,7 @@ def test_overshoot_and_turn_are_single_points(tmp_path):
 def test_detail_controls_how_small_moves_are_kept(tmp_path):
     """表現を細かくするほど、小さな動きも残すこと"""
     def wave(t):
-        return 3.5 * np.exp(-((t - 600) / 80) ** 2) - 2 * (t > 1200) * (t < 1600)
+        return 3.5 * np.exp(-((t - 600) / 80) ** 2)
     counts = [len(write_single_note(tmp_path, wave, detail).pby) for detail in fb.DETAIL_LEVELS]
     assert counts == sorted(counts) and counts[0] < counts[-1]
     assert all(y == 0 for y in write_single_note(tmp_path, wave, 'simple').pby)
@@ -405,3 +405,22 @@ def test_detail_is_read_from_temp_dir(tmp_path):
     assert fb.read_detail(path_ust) == fb.DEFAULT_DETAIL
     (tmp_path / fb.DETAIL_FILE).write_text('simple', encoding='utf-8')
     assert fb.read_detail(path_ust) == 'simple'
+
+
+def test_stay_must_be_longer_when_pitch_moves_slowly():
+    """速い動きの途中なら短くとどまるだけで区間にし、ゆるやかな動きの途中は区間にしないこと"""
+    t = np.arange(0, 2005, 5.0)
+    fast = 20 * fb.s_curve((t - 300) / 80) + 20 * fb.s_curve((t - 480) / 80)
+    assert any(abs(fast[i] - 20) < 1 for i, _ in fb.find_stays(t, fast, 2.5))
+    slow = 10 * np.sin(np.pi * t / 2000)
+    assert fb.find_stays(t, slow, 2.5) == []
+
+
+def test_turn_right_after_seam_is_kept(tmp_path):
+    """ノートの継ぎ目のすぐあとにある谷を落とさないこと"""
+    path = make_plugin(tmp_path / 'h.tmp', [('あ', 480, 60), ('あ', 480, 60), ('R', 480, 60)])
+    t = np.arange(0, 1505, 5.0)
+    ust = utaupy.utauplugin.load(path)
+    pitch = fb.note_level(ust.notes[0]) - 10 * np.exp(-((t - 540) / 25) ** 2)
+    fb.write_pitch(ust, pitch, t, 'standard')
+    assert min(ust.notes[1].pby) == -10

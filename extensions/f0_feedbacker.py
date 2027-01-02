@@ -40,8 +40,13 @@ LEAD_MS = 50
 # (1 - この割合)より進んでいなければ j、どちらでもなければ S字とする。(直線は使わない)
 SHAPE_MIDDLE_RATIO = 0.6
 
-# 音高がほぼ一定にとどまる区間とみなす最短の長さ [ms]
+# 音高がほぼ一定にとどまる区間とみなす最短の長さ [ms]。前後の音高の動きの大きさで変える。
+# 区間の直前・直後の STAY_MIN_MS の間に STAY_FAST_MOVE [10cent] 以上動いていれば STAY_MIN_MS、
+# 動きが小さいほど長くして、最長で STAY_MAX_MS とする。
+# (速い動きの途中で止まるのは短くても歌い回し。ゆるやかな動きの途中は、長くとどまらない限り区間にしない)
 STAY_MIN_MS = 60
+STAY_MAX_MS = 1000
+STAY_FAST_MOVE = 10.0
 
 # ---- 表現の細かさ ----
 # 歌い回しとして残す音高の動きの、最小の大きさ [cent]。これより小さい動きは捨てる。
@@ -467,6 +472,15 @@ def find_stays(times, pitch, min_move) -> list:
     min_move 以上の山や谷は、とどまる区間に含まれない。
     区間の端は、音高が区間の中央値の近くにあるところまで縮める。
     """
+    step = max(1, int(round(STAY_MIN_MS / FRAME_PERIOD)))
+
+    def min_length(i, j):
+        # 区間 i..j の直前・直後の動きが小さいほど、長くとどまることを求める
+        before = abs(pitch[i] - pitch[max(i - step, 0)])
+        after = abs(pitch[min(j + step, len(pitch) - 1)] - pitch[j])
+        move = max(before, after, 1e-9)
+        return float(np.clip(STAY_MIN_MS * STAY_FAST_MOVE / move, STAY_MIN_MS, STAY_MAX_MS))
+
     def search(first, last):
         # first から last の範囲で最も長い区間を探す
         best, i = None, first
@@ -480,11 +494,11 @@ def find_stays(times, pitch, min_move) -> list:
         i, j = best
         near = np.flatnonzero(
             np.abs(pitch[i:j + 1] - np.median(pitch[i:j + 1])) <= min_move / 2)
-        stay = (int(i + near[0]), int(i + near[-1]))
-        return search(first, i - 1) + [stay] + search(j + 1, last)
+        start, end = int(i + near[0]), int(i + near[-1])
+        stay = [(start, end)] if times[end] - times[start] >= min_length(start, end) else []
+        return search(first, i - 1) + stay + search(j + 1, last)
 
-    return [stay for stay in search(0, len(pitch) - 1)
-            if times[stay[1]] - times[stay[0]] >= STAY_MIN_MS]
+    return search(0, len(pitch) - 1)
 
 
 def place_points(grid, curve, borders, levels, first_anchor, joined, min_move):
