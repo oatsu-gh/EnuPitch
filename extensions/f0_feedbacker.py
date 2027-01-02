@@ -29,9 +29,13 @@ SEAM_SEARCH_START = 0.2
 # f0がノートの高さを横切らないときに使う。
 # 継ぎ目をノートの終わりから1ms早めることを、音高が何[10cent]ずれるのと同等とみなすか
 EARLINESS_COST = 0.02
-# ピッチ点を間引くときに許す誤差 [cent]
-# ある点をなくしても、その前後の区間の誤差(RMS)がこれ以下ならなくす。0にすると間引かない。
-THINNING_TOLERANCE = 15
+# ピッチ点の間引き。両隣の点を結ぶ直線からのずれが PBY_UNIT_CENT のこの割合以下の点は省く。
+# 0より小さくすると間引かない。
+THINNING_RATIO = 0.45
+# 音高が動き出す位置・落ち着く位置に点を足すときの条件。
+# 前後の点の高さから KNEE_MARGIN[cent] 以内にとどまる時間が KNEE_MIN_MS[ms] 以上あるとき。
+KNEE_MARGIN = 15
+KNEE_MIN_MS = 60
 # 前のノートとつなぐ最初の区間の最短の長さ [ms]
 # 編集で音程が変わると、その差は最初の区間だけにかかるので、短すぎると急に動いてしまう。
 MIN_TRANSITION_MS = 50
@@ -227,94 +231,51 @@ def choose_shape(pitch, times, start, end) -> str:
     return min(errors, key=errors.get)
 
 
-def segment_error(pitch, times, start, end):
-    """2点を最も合う形状の曲線でつないだときの、元の音高との誤差を返す。
+def thin_points(points) -> list:
+    """両隣の点を結ぶ直線の近くにあるピッチ点を、ずれの小さいものから順に取り除く。
 
-    (二乗誤差の和, 最大の誤差, フレーム数) を返す。
+    上がり続ける(下がり続ける)途中に階段状に並んだ点などが対象になる。
+    山や谷の点は、両隣を結ぶ直線から離れているので残る。
     """
-    inside = (times >= start[0]) & (times < end[0])
-    if not np.any(inside):
-        return 0.0, 0.0, 0
-    x = (times[inside] - start[0]) / (end[0] - start[0])
-    errors = [start[1] + (end[1] - start[1]) * func(x) - pitch[inside]
-              for func in PITCH_SHAPES.values()]
-    best = min(errors, key=lambda e: float(np.sum(e ** 2)))
-    return float(np.sum(best ** 2)), float(np.max(np.abs(best))), int(np.sum(inside))
+    points = list(points)
+    limit = THINNING_RATIO * PBY_UNIT_CENT / 10
+    while len(points) > 2:
+        gaps = [abs(y - np.interp(t, [t0, t1], [y0, y1]))
+                for (t0, y0), (t, y), (t1, y1) in zip(points[:-2], points[1:-1], points[2:])]
+        i = int(np.argmin(gaps))
+        if gaps[i] > limit:
+            break
+        del points[i + 1]
+    return points
 
 
-def refine_points(points, pitch, times, tolerance, min_first=MIN_INTERVAL) -> list:
-    """元の音高から大きく外れる区間に、ピッチ点を足す。
+def add_knee_points(points, pitch, times, min_first=MIN_INTERVAL) -> list:
+    """音高が動き出す位置と、動いたあと落ち着く位置にピッチ点を足す。
 
-    音高が動いたあと落ち着く位置のように、極値でも変曲点でもないが必要な点を補う。
+    高さの違う2点の間で、音高が長いあいだ片方の高さにとどまっているとき、
+    2点をそのままつなぐと、動きがゆっくりになってしまう。
     min_first: 最初の点と2番目の点の最小間隔[ms]
     """
-    points = list(points)
-    for _ in range(100):
-        worst = None
-        for i, (start, end) in enumerate(zip(points[:-1], points[1:])):
+    margin = KNEE_MARGIN / 10
+    result = [points[0]]
+    for i, (start, end) in enumerate(zip(points[:-1], points[1:])):
+        inside = np.flatnonzero((times > start[0]) & (times < end[0]))
+        if len(inside) > 0 and start[1] != end[1]:
             low = start[0] + (min_first if i == 0 else MIN_INTERVAL)
-            high = end[0] - MIN_INTERVAL
-            inside = np.flatnonzero((times >= start[0]) & (times < end[0]))
-            if high < low or len(inside) == 0:
-                continue
-            x = (times[inside] - start[0]) / (end[0] - start[0])
-            error = min(
-                (start[1] + (end[1] - start[1]) * func(x) - pitch[inside]
-                 for func in PITCH_SHAPES.values()),
-                key=lambda e: float(np.sum(e ** 2)))
-            k = int(np.argmax(np.abs(error)))
-            if abs(error[k]) > 2.5 * tolerance and (worst is None or abs(error[k]) > worst[0]):
-                t = float(np.clip(times[inside[k]], low, high))
-                worst = (abs(error[k]), i, (t, round_pitch(np.interp(t, times, pitch))))
-        if worst is None:
-            break
-        points.insert(worst[1] + 1, worst[2])
-    return points
-
-
-def thin_points(points, pitch, times, tolerance) -> list:
-    """なくしても曲線がほとんど変わらないピッチ点を、影響の小さいものから順に取り除く。
-
-    両隣の点をつなぎ直した区間の、元の音高との誤差(RMS)が tolerance[10cent] 以下であること。
-    鋭い山や谷を消さないように、最大の誤差にも上限を設ける。
-    """
-    points = list(points)
-    while len(points) > 2:
-        removable = []
-        for i in range(1, len(points) - 1):
-            total, worst, count = segment_error(pitch, times, points[i - 1], points[i + 1])
-            if count > 0 and np.sqrt(total / count) <= tolerance \
-                    and worst <= 2.5 * tolerance:
-                removable.append((total / count, i))
-        if not removable:
-            break
-        del points[min(removable)[1]]
-    return points
-
-
-def adjust_points(points, pitch, times, min_first=MIN_INTERVAL):
-    """両端以外のピッチ点の高さと時刻を、元の音高との誤差が減るように少しだけ動かす。
-
-    点が少ないときは、単純に丸めた高さより1段上か下のほうが、曲線全体はよく合うことがある。
-    (動かしたあとの点のリスト, 動かしたかどうか) を返す。
-    """
-    points, changed = list(points), False
-    unit = PBY_UNIT_CENT / 10
-    for i in range(1, len(points) - 1):
-        best = None
-        for dy in (-unit, 0, unit):
-            for dt in (-2 * FRAME_PERIOD, -FRAME_PERIOD, 0, FRAME_PERIOD, 2 * FRAME_PERIOD):
-                point = (points[i][0] + dt, points[i][1] + dy)
-                if point[0] - points[i - 1][0] < (min_first if i == 1 else MIN_INTERVAL) \
-                        or points[i + 1][0] - point[0] < MIN_INTERVAL:
-                    continue
-                error = segment_error(pitch, times, points[i - 1], point)[0] \
-                    + segment_error(pitch, times, point, points[i + 1])[0]
-                if best is None or error < best[0] - 1e-9:
-                    best = (error, point)
-        if best is not None and best[1] != points[i]:
-            points[i], changed = best[1], True
-    return points, changed
+            # start の高さから離れる直前のフレームと、end の高さに落ち着く最初のフレーム
+            away = np.flatnonzero(np.abs(pitch[inside] - start[1]) > margin)
+            apart = np.flatnonzero(np.abs(pitch[inside] - end[1]) > margin)
+            leave = times[inside[away[0] - 1]] if len(away) > 0 and away[0] > 0 else None
+            settle = times[inside[apart[-1] + 1]] \
+                if len(apart) > 0 and apart[-1] + 1 < len(inside) else None
+            if leave is not None and leave - start[0] >= KNEE_MIN_MS \
+                    and leave >= low and end[0] - leave >= MIN_INTERVAL:
+                result.append((float(leave), start[1]))
+            if settle is not None and end[0] - settle >= KNEE_MIN_MS and settle >= low \
+                    and settle - result[-1][0] >= MIN_INTERVAL:
+                result.append((float(settle), end[1]))
+        result.append(end)
+    return result
 
 
 def drop_flat_points(points) -> list:
@@ -322,21 +283,6 @@ def drop_flat_points(points) -> list:
     return [p for i, p in enumerate(points)
             if not (0 < i < len(points) - 1
                     and points[i - 1][1] == p[1] == points[i + 1][1])]
-
-
-def simplify_points(points, pitch, times, min_first=MIN_INTERVAL) -> list:
-    """ピッチ点を、元の音高との誤差を見ながら足したり間引いたりする。"""
-    tolerance = THINNING_TOLERANCE / 10
-    if tolerance <= 0:
-        return points
-    points = refine_points(points, pitch, times, tolerance, min_first)
-    for _ in range(4):
-        points = thin_points(points, pitch, times, tolerance)
-        points, changed = adjust_points(points, pitch, times, min_first)
-        points = drop_flat_points(points)
-        if not changed:
-            break
-    return thin_points(points, pitch, times, tolerance)
 
 
 def select_points(first, last, candidates) -> list:
@@ -657,8 +603,9 @@ def place_points(grid, curve, borders, levels, first_anchor, joined):
             anchors[i], anchors[i + 1],
             [p for p in candidates
              if not (joined or i > 0) or p[0] >= anchors[i][0] + MIN_TRANSITION_MS])
-        points = simplify_points(
-            points, curve, grid, MIN_TRANSITION_MS if joined or i > 0 else MIN_INTERVAL)
+        points = thin_points(points)
+        points = drop_flat_points(add_knee_points(
+            points, curve, grid, MIN_TRANSITION_MS if joined or i > 0 else MIN_INTERVAL))
         all_points.append(points)
         all_shapes.append([choose_shape(curve, grid, p0, p1)
                            for p0, p1 in zip(points[:-1], points[1:])])

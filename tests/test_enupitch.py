@@ -319,30 +319,27 @@ def test_seam_without_crossing_is_nearest_to_note_level():
     assert abs(fb.find_seam_time(t, pitch, 0, 0, 1000) - 600) <= 10
 
 
-def test_points_are_thinned_within_tolerance():
-    """ピッチ点を間引いても、元の曲線から大きく外れないこと"""
-    t = np.arange(0, 2005, 5.0)
-    # ゆるやかな起伏に、丸めると階段状の点が並ぶ長い下降が続く曲線
-    pitch = 4 * np.sin(2 * np.pi * t / 900) - 12 * fb.s_curve((t - 1200) / 700)
-    extrema = fb.find_extrema(pitch)
-    inflections = fb.snap_inflections(pitch, extrema, fb.find_inflections(pitch, extrema))
-    candidates = [(float(t[i]), fb.round_pitch(pitch[i])) for i in extrema]
-    candidates += [(i * 5.0, y) for i, y in inflections]
-    first, last = (0.0, fb.round_pitch(pitch[0])), (2000.0, fb.round_pitch(pitch[-1]))
-    before = fb.select_points(first, last, candidates)
-    after = fb.simplify_points(before, pitch, t)
-    assert after[0] == first and after[-1] == last
-    assert len(after) <= len(before)
-    assert all(b[0] - a[0] >= fb.MIN_INTERVAL for a, b in zip(after[:-1], after[1:]))
-    assert all(y == fb.round_pitch(y) for _, y in after)
-    shapes = [fb.choose_shape(pitch, t, a, b) for a, b in zip(after[:-1], after[1:])]
-    error = fb.draw_points(t, [after], [shapes]) - pitch
-    assert np.max(np.abs(error[:-1])) <= 2.5 * fb.THINNING_TOLERANCE / 10 + 0.01
+def test_points_near_line_between_neighbors_are_removed():
+    """両隣を結ぶ直線の近くにある点は省き、山や谷の点は残すこと"""
+    # 階段状に上がったあと、山と谷がある
+    points = [(0.0, 0.0), (100.0, 5.0), (200.0, 10.0), (300.0, 15.0), (400.0, 20.0),
+              (500.0, 10.0), (600.0, 20.0), (700.0, 20.0)]
+    assert fb.thin_points(points) == [
+        (0.0, 0.0), (400.0, 20.0), (500.0, 10.0), (600.0, 20.0), (700.0, 20.0)]
+    # 直線から大きく外れる点は残す
+    points = [(0.0, 0.0), (100.0, 15.0), (400.0, 20.0)]
+    assert fb.thin_points(points) == points
 
 
-def test_point_is_added_where_pitch_settles(tmp_path):
+def test_point_is_added_where_pitch_settles():
     """音高が動いたあと落ち着く位置に点を足して、動きを遅らせないこと"""
     t = np.arange(0, 1005, 5.0)
     pitch = 20 * fb.s_curve((t - 100) / 80)  # 100〜180msで2半音上がり、そのまま
-    points = fb.simplify_points([(100.0, 0.0), (1000.0, 20.0)], pitch, t)
-    assert len(points) == 3 and 150 <= points[1][0] <= 230 and points[1][1] == 20
+    points = fb.add_knee_points([(100.0, 0.0), (1000.0, 20.0)], pitch, t)
+    assert len(points) == 3 and 150 <= points[1][0] <= 200 and points[1][1] == 20
+    # 動き出す位置にも足す
+    points = fb.add_knee_points([(0.0, 0.0), (180.0, 20.0)], pitch, t)
+    assert len(points) == 3 and 80 <= points[1][0] <= 130 and points[1][1] == 0
+    # 2点の間をずっと動いているときは足さない
+    points = [(100.0, 0.0), (180.0, 20.0)]
+    assert fb.add_knee_points(points, pitch, t) == points
