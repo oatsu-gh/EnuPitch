@@ -301,3 +301,48 @@ def test_vibrato_in_joined_notes(tmp_path):
     error = result - np.interp(np.arange(500, 8500), t, pitch)
     assert np.sqrt(np.mean(error ** 2)) < 2.5
 
+
+
+def test_seam_is_where_f0_crosses_note_level():
+    """継ぎ目は、f0がノートの高さを最後に横切る時刻になること"""
+    t = np.arange(0, 1005, 5.0)
+    # 0〜1000msのノート。高さ0を250, 500, 750msで横切り、そのあとは下がり続ける
+    pitch = 3 * np.sin(2 * np.pi * t / 500)
+    pitch[t > 750] = -(t[t > 750] - 750) * 0.02
+    assert abs(fb.find_seam_time(t, pitch, 0, 0, 1000) - 750) <= 5
+
+
+def test_seam_without_crossing_is_nearest_to_note_level():
+    """f0がノートの高さに届かないときは、最も近づく時刻を継ぎ目にすること"""
+    t = np.arange(0, 1005, 5.0)
+    pitch = -2 - 30 * np.abs(t - 600) / 600
+    assert abs(fb.find_seam_time(t, pitch, 0, 0, 1000) - 600) <= 10
+
+
+def test_points_are_thinned_within_tolerance():
+    """ピッチ点を間引いても、元の曲線から大きく外れないこと"""
+    t = np.arange(0, 2005, 5.0)
+    # ゆるやかな起伏に、丸めると階段状の点が並ぶ長い下降が続く曲線
+    pitch = 4 * np.sin(2 * np.pi * t / 900) - 12 * fb.s_curve((t - 1200) / 700)
+    extrema = fb.find_extrema(pitch)
+    inflections = fb.snap_inflections(pitch, extrema, fb.find_inflections(pitch, extrema))
+    candidates = [(float(t[i]), fb.round_pitch(pitch[i])) for i in extrema]
+    candidates += [(i * 5.0, y) for i, y in inflections]
+    first, last = (0.0, fb.round_pitch(pitch[0])), (2000.0, fb.round_pitch(pitch[-1]))
+    before = fb.select_points(first, last, candidates)
+    after = fb.simplify_points(before, pitch, t)
+    assert after[0] == first and after[-1] == last
+    assert len(after) <= len(before)
+    assert all(b[0] - a[0] >= fb.MIN_INTERVAL for a, b in zip(after[:-1], after[1:]))
+    assert all(y == fb.round_pitch(y) for _, y in after)
+    shapes = [fb.choose_shape(pitch, t, a, b) for a, b in zip(after[:-1], after[1:])]
+    error = fb.draw_points(t, [after], [shapes]) - pitch
+    assert np.max(np.abs(error[:-1])) <= 2.5 * fb.THINNING_TOLERANCE / 10 + 0.01
+
+
+def test_point_is_added_where_pitch_settles(tmp_path):
+    """音高が動いたあと落ち着く位置に点を足して、動きを遅らせないこと"""
+    t = np.arange(0, 1005, 5.0)
+    pitch = 20 * fb.s_curve((t - 100) / 80)  # 100〜180msで2半音上がり、そのまま
+    points = fb.simplify_points([(100.0, 0.0), (1000.0, 20.0)], pitch, t)
+    assert len(points) == 3 and 150 <= points[1][0] <= 230 and points[1][1] == 20
