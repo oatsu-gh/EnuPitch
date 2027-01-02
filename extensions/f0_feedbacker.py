@@ -476,8 +476,9 @@ def find_stays(times, pitch, min_move) -> list:
 
     def min_length(i, j):
         # 区間 i..j の直前・直後の動きが小さいほど、長くとどまることを求める
-        before = abs(pitch[i] - pitch[max(i - step, 0)])
-        after = abs(pitch[min(j + step, len(pitch) - 1)] - pitch[j])
+        # (行って戻る動きも数えるように、2点の差ではなく幅で測る)
+        before = np.ptp(pitch[max(i - step, 0):i + 1])
+        after = np.ptp(pitch[j:j + step + 1])
         move = max(before, after, 1e-9)
         return float(np.clip(STAY_MIN_MS * STAY_FAST_MOVE / move, STAY_MIN_MS, STAY_MAX_MS))
 

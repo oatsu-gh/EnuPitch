@@ -424,3 +424,12 @@ def test_turn_right_after_seam_is_kept(tmp_path):
     pitch = fb.note_level(ust.notes[0]) - 10 * np.exp(-((t - 540) / 25) ** 2)
     fb.write_pitch(ust, pitch, t, 'standard')
     assert min(ust.notes[1].pby) == -10
+
+
+def test_short_dip_does_not_bend_whole_note(tmp_path):
+    """短い谷の前後は、ノートの高さにとどまったままにすること"""
+    note = write_single_note(tmp_path, lambda t: -10 * np.exp(-((t - 700) / 16) ** 2))
+    times = np.cumsum([note.pbs[0]] + list(note.pbw))
+    dip = list(note.pby).index(-10)
+    assert note.pby[dip - 1] == 0 and note.pby[dip + 1] == 0
+    assert times[dip + 2] - times[dip] <= 150
