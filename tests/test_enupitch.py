@@ -322,10 +322,11 @@ def test_rule_vibrato_reads_parameters_from_extrema():
 
 
 def test_rule_shape_follows_curve():
-    """ルールベースの形状は、区間の途中の音高から決まること"""
+    """形状は区間の中央の音高から決まること。直線は選ばないこと"""
     t = np.arange(0, 205, 5.0)
     for shape, func in fb.PITCH_SHAPES.items():
-        assert fb.rule_shape(10 * func(t / 200), t, (0.0, 0.0), (200.0, 10.0)) == shape
+        expected = '' if shape == 's' else shape
+        assert fb.rule_shape(10 * func(t / 200), t, (0.0, 0.0), (200.0, 10.0)) == expected
     assert fb.rule_shape(np.zeros(len(t)), t, (0.0, 0.0), (200.0, 0.0)) == ''
 
 

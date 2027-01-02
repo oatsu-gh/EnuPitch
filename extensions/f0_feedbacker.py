@@ -37,10 +37,8 @@ LEAD_MS = 50
 
 # ピッチ曲線の形状を決めるときのしきい値。
 # 区間の中央で、2点の高さの差のうちこの割合を超えて進んでいれば r、
-# (1 - この割合)より進んでいなければ j とする。
+# (1 - この割合)より進んでいなければ j、どちらでもなければ S字とする。(直線は使わない)
 SHAPE_MIDDLE_RATIO = 0.6
-# 区間の 1/4 から 3/4 の間に進む割合がこれを超えるなら S字、超えないなら直線とする。
-SHAPE_STEEP_RATIO = 0.6
 
 # 音高がほぼ一定にとどまる区間とみなす最短の長さ [ms]
 STAY_MIN_MS = 60
@@ -174,22 +172,21 @@ def repair_pitch_fall(times, pitch, end, level):
 
 
 def rule_shape(pitch, times, start, end) -> str:
-    """2点 (時刻, 音高) をつなぐ曲線の形状を、区間の 1/4, 1/2, 3/4 の位置の音高から決める。
+    """2点 (時刻, 音高) をつなぐ曲線の形状を、区間の中央の音高から決める。
 
-    中央で半分より先に進んでいれば r (はじめが急)、進んでいなければ j (終わりが急)。
-    どちらでもなければ、中ほどが急なら S字、そうでなければ直線。
+    中央で半分より先に進んでいれば r (はじめが急)、進んでいなければ j (終わりが急)、
+    どちらでもなければ S字。直線は使わない。
     """
     (t_start, y_start), (t_end, y_end) = start, end
     if y_start == y_end or t_end - t_start < 2 * FRAME_PERIOD:
         return ''
-    quarter = (t_end - t_start) / 4
-    progress = (np.interp(t_start + quarter * np.arange(1, 4), times, pitch) - y_start) \
-        / (y_end - y_start)
-    if progress[1] > SHAPE_MIDDLE_RATIO:
+    middle = float(np.interp((t_start + t_end) / 2, times, pitch))
+    progress = (middle - y_start) / (y_end - y_start)
+    if progress > SHAPE_MIDDLE_RATIO:
         return 'r'
-    if progress[1] < 1 - SHAPE_MIDDLE_RATIO:
+    if progress < 1 - SHAPE_MIDDLE_RATIO:
         return 'j'
-    return '' if progress[2] - progress[0] > SHAPE_STEEP_RATIO else 's'
+    return ''
 
 
 def drop_flat_points(points) -> list:
