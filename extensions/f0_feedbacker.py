@@ -73,7 +73,7 @@ VIBRATO_PERIOD_TOLERANCE = 0.3
 # 揺れが何周期以上続いたらビブラートとみなすか
 VIBRATO_MIN_CYCLES = 2
 # ビブラートとみなす深さ(片側の振幅) [cent]。UTAUで指定できるのは 5 から 200
-VIBRATO_MIN_DEPTH = 10
+VIBRATO_MIN_DEPTH = 5
 VIBRATO_MAX_DEPTH = 200
 # 揺れの大きさが、ほかの山や谷の何倍を超えたら、ビブラートの端とはみなさないか
 # (ノートの最初のしゃくりや、次のノートへの移動を、ビブラートに含めないため)
