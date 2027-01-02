@@ -463,14 +463,15 @@ def write_phrase(notes, start, pitch, times, lead, previous_level=None, min_move
 def find_stays(times, pitch, min_move) -> list:
     """音高がほぼ一定にとどまる区間 (最初のインデックス, 最後のインデックス) のリストを返す。
 
-    音高の幅が ±min_move に収まる区間のうち、最も長いものから順に取り出す。
+    音高の幅が min_move に収まる区間のうち、最も長いものから順に取り出す。
+    min_move 以上の山や谷は、とどまる区間に含まれない。
     区間の端は、音高が区間の中央値の近くにあるところまで縮める。
     """
     def search(first, last):
         # first から last の範囲で最も長い区間を探す
         best, i = None, first
         for j in range(first, last + 1):
-            while np.ptp(pitch[i:j + 1]) > 2 * min_move:
+            while np.ptp(pitch[i:j + 1]) > min_move:
                 i += 1
             if best is None or j - i > best[1] - best[0]:
                 best = (i, j)
@@ -523,7 +524,8 @@ def place_points(grid, curve, borders, levels, first_anchor, joined, min_move):
             t_start, t_end = max(float(grid[i]), earliest), min(float(grid[j]), t_last)
             if t_end - t_start >= MIN_INTERVAL:
                 candidates += [(t_start, height), (t_end, height)]
-        candidates += [p for p in turns if p[0] >= earliest]
+        # 山と谷は、継ぎ目のすぐあとにあっても残す
+        candidates += [p for p in turns if p[0] >= t_first + MIN_INTERVAL]
         points = select_points(anchors[k], anchors[k + 1], candidates)
         all_points.append(points)
         all_shapes.append([rule_shape(curve, grid, p0, p1)
