@@ -77,12 +77,13 @@ LOUDNESS_DICT = {
     'Soft': '0003'
 }
 
-# ピッチ点の決め方。値は f0_feedbacker.py の MODES、ファイル名は MODE_FILE と合わせる。
-PITCH_MODE_DICT = {
-    'Fitting': 'fit',
-    'Rule-based': 'rule',
+# 表現の細かさ。値は f0_feedbacker.py の DETAIL_LEVELS、ファイル名は DETAIL_FILE と合わせる。
+PITCH_DETAIL_DICT = {
+    'Simple': 'simple',
+    'Standard': 'standard',
+    'Detailed': 'detailed',
 }
-PITCH_MODE_FILE = 'enupitch_pitch_mode.txt'
+PITCH_DETAIL_FILE = 'enupitch_pitch_detail.txt'
 
 STYLE_DICT = {
     'Standard': 'standard3',
@@ -94,8 +95,8 @@ STYLE_DICT = {
 
 
 def edit_ust_flags(loudness: str, style: str, style_shift_amount: str,
-                   pitch_mode: str = 'Fitting'):
-    """USTファイルのフラグに追記し、ピッチ点の決め方を一時フォルダに書き出す
+                   pitch_detail: str = 'Standard'):
+    """USTファイルのフラグに追記し、ピッチの表現の細かさを一時フォルダに書き出す
     """
     parser = ArgumentParser()
     parser.add_argument('--ust', help='選択部分のノートのUSTファイルのパス')
@@ -113,7 +114,7 @@ def edit_ust_flags(loudness: str, style: str, style_shift_amount: str,
     print('Selected loudness  :', loudness)
     print('Seledted style     :', style)
     print('Generated flag     :', flags)
-    print('Pitch mode         :', pitch_mode)
+    print('Pitch detail       :', pitch_detail)
 
     # USTを読み込み
     ust = utaupy.ust.load(path_ust)
@@ -123,9 +124,9 @@ def edit_ust_flags(loudness: str, style: str, style_shift_amount: str,
         # USTファイルを上書き
     ust.write(path_ust)
 
-    # ピッチ点の決め方は、あとで f0_feedbacker.py が読む
-    with open(join(dirname(path_ust), PITCH_MODE_FILE), 'w', encoding='utf-8') as f:
-        f.write(PITCH_MODE_DICT[pitch_mode])
+    # 表現の細かさは、あとで f0_feedbacker.py が読む
+    with open(join(dirname(path_ust), PITCH_DETAIL_FILE), 'w', encoding='utf-8') as f:
+        f.write(PITCH_DETAIL_DICT[pitch_detail])
 
 
 def flet_ui(page: ft.Page):
@@ -139,7 +140,7 @@ def flet_ui(page: ft.Page):
         edit_ust_flags(loudness=loudness.value,
                        style=style.value,
                        style_shift_amount=style_shift_amounts[style_shift_selector.selected_index],
-                       pitch_mode=pitch_mode.value)
+                       pitch_detail=pitch_detail.value)
         page.window.close()
 
     page.window.center()
@@ -190,18 +191,20 @@ def flet_ui(page: ft.Page):
         value='Standard',
     )
 
-    # ピッチ点の決め方の選択用 ラジオボックス
-    pitch_mode = ft.RadioGroup(
+    # ピッチの表現の細かさの選択用 ラジオボックス
+    pitch_detail = ft.RadioGroup(
         content=ft.Row(
             [
-                ft.Radio(value="Fitting", label="Fitting (再現度優先)",
-                         active_color=ft.colors.BLUE),
-                ft.Radio(value="Rule-based", label="Rule-based (速度優先)",
+                ft.Radio(value="Simple", label="Simple (少なめ)",
                          active_color=ft.colors.GREEN),
+                ft.Radio(value="Standard", label="Standard (標準)",
+                         active_color=ft.colors.BLUE),
+                ft.Radio(value="Detailed", label="Detailed (細かめ)",
+                         active_color=ft.colors.PURPLE),
             ],
             alignment=ft.MainAxisAlignment.START,
         ),
-        value='Fitting',
+        value='Standard',
     )
 
     # 選択肢に表示する順に並べたスタイルシフトの量
@@ -268,10 +271,10 @@ def flet_ui(page: ft.Page):
                         padding=10
                     )
                 ),
-                ft.Text('\n4. Select pitch mode (ピッチ点の決め方)'),
+                ft.Text('\n4. Select pitch detail (ピッチの表現の細かさ)'),
                 ft.Card(
                     ft.Container(
-                        pitch_mode,
+                        pitch_detail,
                         width=600,
                         height=60,
                         padding=10
