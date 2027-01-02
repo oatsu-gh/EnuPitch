@@ -344,13 +344,13 @@ def test_vibrato_is_taken_from_end_of_note():
     assert fb.rule_vibrato(t, early, 0, 2000) is None
 
 
-def write_single_note(tmp_path, wave, detail='detailed', length=1920, unit=None):
+def write_single_note(tmp_path, wave, unit=None, length=1920):
     """休符にはさまれた1ノート(2000ms)に wave(t)[10cent] の音高を書き戻して、ノートを返す。"""
     path = make_plugin(tmp_path / 'g.tmp', [('R', 480, 60), ('あ', length, 60), ('R', 480, 60)])
     t = np.arange(0, 3005, 5.0)
     pitch = fb.note_level(utaupy.utauplugin.load(path).notes[1]) + wave(t - 500)
     ust = utaupy.utauplugin.load(path)
-    fb.write_pitch(ust, pitch, t, detail, unit)
+    fb.write_pitch(ust, pitch, t, unit)
     return ust.notes[1]
 
 
@@ -388,23 +388,24 @@ def test_overshoot_and_turn_are_single_points(tmp_path):
     assert [y for y in note.pby if y != 0] == [10]
 
 
-def test_detail_controls_how_small_moves_are_kept(tmp_path):
-    """表現を細かくするほど、小さな動きも残すこと"""
+def test_threshold_follows_rounding_unit(tmp_path):
+    """丸める単位を細かくするほど、小さな動きも残すこと"""
     def wave(t):
-        return 3.5 * np.exp(-((t - 600) / 80) ** 2)
-    counts = [len(write_single_note(tmp_path, wave, detail).pby) for detail in fb.DETAIL_LEVELS]
+        return 3.5 * np.exp(-((t - 600) / 80) ** 2) + 0.8 * np.exp(-((t - 1300) / 60) ** 2)
+    notes = {unit: write_single_note(tmp_path, wave, unit) for unit in fb.PBY_UNITS}
+    counts = [len(notes[unit].pby) for unit in sorted(notes, reverse=True)]
     assert counts == sorted(counts) and counts[0] < counts[-1]
-    assert all(y == 0 for y in write_single_note(tmp_path, wave, 'simple').pby)
-    with pytest.raises(ValueError):
-        write_single_note(tmp_path, wave, 'unknown')
+    assert all(y == 0 for y in notes[100].pby)        # 35centの山は、しきい値50centでは捨てる
+    assert max(notes[50].pby) == 5                    # しきい値25centでは残す
+    assert sorted(set(notes[10].pby)) == [0, 1, 4]    # しきい値5centなら、8centの山も残す
 
 
-def test_settings_are_read_from_temp_dir(tmp_path):
-    """画面で選んだ表現の細かさと丸める単位を、一時フォルダのファイルから読むこと"""
+def test_unit_is_read_from_temp_dir(tmp_path):
+    """画面で選んだ丸める単位を、一時フォルダのファイルから読むこと"""
     path_ust = str(tmp_path / 'temp.ust')
-    assert fb.read_settings(path_ust) == (fb.DEFAULT_DETAIL, fb.PBY_UNIT_CENT)
-    (tmp_path / fb.SETTINGS_FILE).write_text('simple 10', encoding='utf-8')
-    assert fb.read_settings(path_ust) == ('simple', 10)
+    assert fb.read_unit(path_ust) == fb.PBY_UNIT_CENT
+    (tmp_path / fb.SETTINGS_FILE).write_text('10', encoding='utf-8')
+    assert fb.read_unit(path_ust) == 10
 
 
 @pytest.mark.parametrize('unit', fb.PBY_UNITS)
@@ -455,7 +456,7 @@ def test_turn_right_after_seam_is_kept(tmp_path):
     t = np.arange(0, 1505, 5.0)
     ust = utaupy.utauplugin.load(path)
     pitch = fb.note_level(ust.notes[0]) - 10 * np.exp(-((t - 540) / 25) ** 2)
-    fb.write_pitch(ust, pitch, t, 'detailed')
+    fb.write_pitch(ust, pitch, t)
     assert min(ust.notes[1].pby) == -10
 
 

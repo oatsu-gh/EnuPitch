@@ -9,8 +9,9 @@ ENUNUで合成したf0をUTAUのピッチ曲線としてフィードバックす
 - ピッチ点は、ビブラートを除いた曲線について、次の2種類だけを置く。
     1. 音高がほぼ一定にとどまる区間の両端
     2. その外にある山と谷 (折り返し点)
-  これより細かい動きは捨てる。どこまで残すかは「表現の細かさ」で決まる。
+  これより細かい動きは捨てる。
 - ピッチ点の音高は、選んだ単位に丸める。
+  丸めると見えなくなる動き(単位の半分より小さい動き)は、点にしない。
 """
 from argparse import ArgumentParser
 from os.path import dirname, isfile, join
@@ -20,7 +21,7 @@ import utaupy
 
 FRAME_PERIOD = 5  # ms
 # ピッチ点の音高(PBY)を丸める単位 [cent] の選択肢と初期値。50 = 四分音
-PBY_UNITS = (1, 5, 10, 25, 50, 100)
+PBY_UNITS = (10, 25, 50, 100)
 PBY_UNIT_CENT = 50
 # ピッチ点どうしの最小間隔 [ms]
 MIN_INTERVAL = 15
@@ -56,14 +57,14 @@ STAY_MIN_MS = 60
 STAY_MOVE_RATIO = 2
 STAY_LOOK_MS = 200
 
-# ---- 表現の細かさ ----
-# 歌い回しとして残す動きの最小の大きさ [cent]。
+# ---- 残す動きの大きさ ----
+# 歌い回しとして残す動きの最小の大きさは、丸める単位の MIN_MOVE_RATIO 倍 (下限 MIN_MOVE_FLOOR [cent])。
 # 前後との差がこれより小さい山と谷は捨て、音高の幅がこれ以内の区間を「とどまる区間」とみなす。
 # とどまる区間の高さがノートの高さからこれ以内なら、ノートの高さに合わせる。
-DETAIL_LEVELS = {'simple': 50, 'detailed': 25}
-DEFAULT_DETAIL = 'detailed'
+MIN_MOVE_RATIO = 0.5
+MIN_MOVE_FLOOR = 5
 # 実行時の設定を書いたファイルの名前 (enupitch_launcher_with_flet.py が一時フォルダに作る)
-# 中身は「表現の細かさ 丸める単位」(例: detailed 50)
+# 中身は、丸める単位 [cent]
 SETTINGS_FILE = 'enupitch_pitch_settings.txt'
 
 # ---- ビブラート ----
@@ -434,8 +435,7 @@ def note_level(note) -> float:
     return 10.0 * (note.notenum - 69)
 
 
-def write_phrase(notes, start, pitch, times, lead, previous_level=None, min_move=None,
-                 unit=None):
+def write_phrase(notes, start, pitch, times, lead, previous_level=None, unit=None):
     """休符を挟まずに続くノートにピッチ点を登録する。
 
     UTAUは、前のノートのピッチに、次のノートのピッチ曲線を差分として足す。
@@ -449,11 +449,11 @@ def write_phrase(notes, start, pitch, times, lead, previous_level=None, min_move
     start: 最初のノートの開始時刻[ms]
     lead: 最初のノートの曲線を何ms手前から書き始めるか
     previous_level: 選択範囲の直前に歌詞のあるノートがあるとき、その高さ
-    min_move: 歌い回しとして残す動きの最小の大きさ[10cent]
     unit: ピッチ点の音高を丸める単位[cent]
     """
-    if min_move is None:
-        min_move = DETAIL_LEVELS[DEFAULT_DETAIL] / 10
+    unit = unit or PBY_UNIT_CENT
+    # 残す動きの最小の大きさ [10cent]
+    min_move = max(unit * MIN_MOVE_RATIO, MIN_MOVE_FLOOR) / 10
     # ノートの境界の時刻。累積で計算するので丸め誤差がたまらない。
     borders = start + np.cumsum([0.0] + [note.length_ms for note in notes])
     levels = [note_level(note) for note in notes]
@@ -573,28 +573,23 @@ def place_points(grid, curve, borders, levels, first_anchor, joined, min_move, u
     return all_points, all_shapes
 
 
-def read_settings(path_ust) -> tuple:
-    """実行時に選ばれた (表現の細かさ, 丸める単位) を、一時フォルダの設定ファイルから読む。"""
+def read_unit(path_ust) -> int:
+    """実行時に選ばれた丸める単位[cent]を、一時フォルダの設定ファイルから読む。"""
     path = join(dirname(path_ust), SETTINGS_FILE) if path_ust else ''
     if not isfile(path):
-        return DEFAULT_DETAIL, PBY_UNIT_CENT
+        return PBY_UNIT_CENT
     with open(path, encoding='utf-8') as f:
-        detail, unit = f.read().split()
-    return detail.lower(), int(unit)
+        return int(f.read().strip())
 
 
-def write_pitch(ust, pitch, times, detail=None, unit=None):
+def write_pitch(ust, pitch, times, unit=None):
     """曲全体のピッチ点を登録する。
 
-    detail: 表現の細かさ (DETAIL_LEVELS のキー)
     unit: ピッチ点の音高を丸める単位[cent] (PBY_UNITS のどれか)
     """
-    detail, unit = detail or DEFAULT_DETAIL, unit or PBY_UNIT_CENT
-    if detail not in DETAIL_LEVELS:
-        raise ValueError(f'表現の細かさは {tuple(DETAIL_LEVELS)} のどれかで指定してください。({detail})')
+    unit = unit or PBY_UNIT_CENT
     if unit not in PBY_UNITS:
         raise ValueError(f'丸める単位は {PBY_UNITS} のどれかで指定してください。({unit})')
-    min_move = DETAIL_LEVELS[detail] / 10
     notes = ust.notes
     borders = np.cumsum([0.0] + [note.length_ms for note in notes])
     i = 0
@@ -613,21 +608,20 @@ def write_pitch(ust, pitch, times, detail=None, unit=None):
             lead = max(1, min(LEAD_MS, int(previous.length_ms / 2)))
             if not is_rest(previous):
                 previous_level = note_level(previous)
-        write_phrase(notes[i:end], borders[i], pitch, times, lead, previous_level, min_move, unit)
+        write_phrase(notes[i:end], borders[i], pitch, times, lead, previous_level, unit)
         i = end
 
 
-def main(path_f0, path_plugin, detail=None, unit=None):
+def main(path_f0, path_plugin, unit=None):
     """f0をUTAUのピッチに変換して、プラグイン用一時ファイルを上書きする。
 
-    detail: 表現の細かさ。'simple', 'detailed' のどちらか
     unit: ピッチ点の音高を丸める単位[cent]
     """
     ust = utaupy.utauplugin.load(path_plugin)
     pitch, times = load_f0(path_f0)
-    detail, unit = detail or DEFAULT_DETAIL, unit or PBY_UNIT_CENT
-    print(f'各ノートにピッチ点を登録します。(detail: {detail}, round: {unit} cent)')
-    write_pitch(ust, pitch, times, detail, unit)
+    unit = unit or PBY_UNIT_CENT
+    print(f'各ノートにピッチ点を登録します。(round: {unit} cent)')
+    write_pitch(ust, pitch, times, unit)
     print('TMPファイルを上書きします。')
     ust.write(path_plugin)
     print('完了しました。')
@@ -639,12 +633,9 @@ if __name__ == '__main__':
     parser.add_argument('--f0', help='f0.csvのパス')
     parser.add_argument('--feedback', help='UTAUにフィードバックするために上書きするtmpファイル')
     parser.add_argument('--ust', help='一時フォルダにあるUSTファイルのパス')
-    parser.add_argument('--detail', choices=tuple(DETAIL_LEVELS),
-                        help='表現の細かさ (指定しなければ画面で選んだもの)')
     parser.add_argument('--round', type=int, choices=PBY_UNITS,
                         help='ピッチ点の音高を丸める単位[cent] (指定しなければ画面で選んだもの)')
     # 使わない引数は無視
     args, _ = parser.parse_known_args()
     # 実行引数を渡して処理
-    selected = read_settings(args.ust)
-    main(args.f0, args.feedback, args.detail or selected[0], args.round or selected[1])
+    main(args.f0, args.feedback, args.round or read_unit(args.ust))
