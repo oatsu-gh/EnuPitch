@@ -442,7 +442,11 @@ def clear_pitch(note):
 def write_vibrato(note, vbr):
     """ノートにビブラートを登録する。vbr が None のときは、ビブラートをなくす。"""
     if vbr is not None:
-        note['VBR'] = ','.join(str(int(x)) for x in list(vbr[:7]) + [0])
+        values = [int(x) for x in vbr[:7]]
+        # 位相は周期的なので、0〜99に直しても同じ波形になる。
+        # (UTAUの編集画面は負の値の符号を表示しないので、負の値を避ける)
+        values[5] %= 100
+        note['VBR'] = ','.join(str(x) for x in values + [0])
     elif note.get('VBR'):
         note['VBR'] = NO_VIBRATO
 
