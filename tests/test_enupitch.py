@@ -227,8 +227,7 @@ def has_vibrato(note) -> bool:
 
 
 @pytest.mark.parametrize('vbr', [
-    (60, 170, 40, 20, 10, 0, 0), (100, 140, 25, 10, 10, 30, 0), (35, 220, 70, 50, 30, -20, 0),
-    (80, 180, 30, 30, 30, 0, 50)])
+    (60, 170, 40, 20, 10, 0, 0), (100, 140, 25, 10, 10, 30, 0), (35, 220, 70, 50, 30, -20, 0)])
 def test_vibrato_is_reproduced(tmp_path, vbr):
     """UTAUのビブラートと同じ形の揺れから、元の値を推定できること"""
     note, pitch, result = feedback_single_note(
@@ -236,10 +235,10 @@ def test_vibrato_is_reproduced(tmp_path, vbr):
     assert has_vibrato(note)
     ratio, period, depth, fade_in, fade_out = note.vbr[:5]
     assert abs(period - vbr[1]) <= 6 and abs(depth - vbr[2]) <= 0.15 * vbr[2]
-    if vbr[6] == 0:
-        # 「高さ」があると、長さと入の組み合わせは1通りに決まらない
-        assert abs(ratio - vbr[0]) <= 3
-        assert abs(fade_in - vbr[3]) <= 8 and abs(fade_out - vbr[4]) <= 8
+    assert abs(ratio - vbr[0]) <= 3
+    assert abs(fade_in - vbr[3]) <= 8 and abs(fade_out - vbr[4]) <= 8
+    # 「高さ」は使わない
+    assert note.vbr[6] == 0
     # 位相は長さの誤差を打ち消すように決まるので、波形で比べる
     assert np.sqrt(np.mean((result - pitch) ** 2)) < 0.6  # 6cent未満
     # ピッチ点は、揺れを除いた平らな曲線だけを表す

@@ -54,9 +54,6 @@ VIBRATO_MAX_RESIDUAL = 0.5
 # ピッチ点だけで表すときに比べて、元のf0との誤差(RMS)がこれより大きく増えるなら、
 # ビブラートにしない [cent]
 VIBRATO_MAX_WORSENING = 3
-# 揺れの中心とノートの高さの差がこれ以下なら、VBRの「高さ」で表す [cent]
-# これより大きな差はピッチ点で表す。
-VIBRATO_MAX_OFFSET = PBY_UNIT_CENT / 2
 # ビブラートのないノートに書く値。
 # プラグインからは、VBRの行を省いたり値を空にしたりしても、元のビブラートが消えない。
 NO_VIBRATO = '0,180,0,0,0,0,0,0'
@@ -336,12 +333,11 @@ def find_oscillation(times, values):
     return oscillation, weight, (float(t_ext[first]), float(t_ext[last]), float(period))
 
 
-def fit_vibrato(times, values, start, end, level):
+def fit_vibrato(times, values, start, end):
     """ノート1つぶんの音高に最もよく合うVBRの値を返す。合わなければ None を返す。
 
     times, values: ノートの範囲の時刻[ms]と音高[10cent]
     start, end: ノートの開始時刻と終了時刻[ms]
-    level: ノートの高さ[10cent]
     """
     length = end - start
     found = find_oscillation(times, values) \
@@ -412,16 +408,7 @@ def fit_vibrato(times, values, start, end, level):
     residual = weight * (oscillation - utau_vibrato(t_note, length, vbr))
     if float(np.sum(residual ** 2)) > VIBRATO_MAX_RESIDUAL * energy:
         return None
-    # 揺れの中心がノートの高さからずれているぶんを、VBRの「高さ」で表す
-    span = length * ratio / 100
-    fade = vibrato_fade(t_note - (length - span), span, fade_in, fade_out)
-    in_run = (times >= t_first) & (times <= t_last) & (fade >= 0.5)
-    if np.any(in_run):
-        # しゃくりなどに引きずられないように、中央値を使う
-        offset = 10 * float(np.median(
-            (values - oscillation - level)[in_run] / fade[in_run]))
-        if abs(offset) <= min(depth, VIBRATO_MAX_OFFSET):
-            vbr[6] = round(100 * offset / depth)
+    # VBRの「高さ」は常に0にする。(UTAUの編集画面では負の値の符号が表示されず、紛らわしいため)
     return vbr
 
 
@@ -488,9 +475,9 @@ def write_phrase(notes, start, pitch, times, lead, previous_level=None):
 
     lengths = np.diff(borders)
     vibratos = []
-    for level, t0, t1 in zip(levels, borders[:-1], borders[1:]):
+    for t0, t1 in zip(borders[:-1], borders[1:]):
         inside = (grid >= t0) & (grid <= t1)
-        vibratos.append(fit_vibrato(grid[inside], curve[inside], t0, t1, level))
+        vibratos.append(fit_vibrato(grid[inside], curve[inside], t0, t1))
 
     def plan(vibratos):
         """ビブラートを差し引いた曲線にピッチ点を置き、ノートごとの誤差も返す。"""
