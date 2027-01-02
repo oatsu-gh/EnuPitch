@@ -65,11 +65,14 @@ DEFAULT_MODE = 'fit'
 MODE_FILE = 'enupitch_pitch_mode.txt'
 
 # ---- ビブラート ----
-# ビブラートとみなす揺れの周期 [ms]。125ms = 8Hz, 250ms = 4Hz
-VIBRATO_MIN_PERIOD = 125
+# ビブラートとみなす揺れの周期 [ms]。64ms = 約16Hz, 250ms = 4Hz。UTAUで指定できるのは 64 から 512
+VIBRATO_MIN_PERIOD = 64
 VIBRATO_MAX_PERIOD = 250
 # 揺れの山と谷の間隔は一定ではないので、半周期ごとの長さにはこの割合までのずれを許す
 VIBRATO_PERIOD_TOLERANCE = 0.3
+# 揺れが止まってからノートの終わりまでが、周期のこの倍数より長いときは、ビブラートにしない。
+# (UTAUのビブラートは、必ずノートの終わりまで続くため)
+VIBRATO_MAX_END_GAP = 3.0
 # 揺れが何周期以上続いたらビブラートとみなすか
 VIBRATO_MIN_CYCLES = 2
 # ビブラートとみなす深さ(片側の振幅) [cent]。UTAUで指定できるのは 5 から 200
@@ -495,10 +498,11 @@ def significant_extrema(values, min_swing) -> list:
 
 
 def find_oscillation(times, values):
-    """周期的な揺れを探す。
+    """ノートの終わり側にある周期的な揺れを探す。
 
+    ノートの前半の揺れや、周期のそろわない揺れは対象にしない。(ピッチ点で表す)
     揺れの成分(揺れていないところは0)、その信頼度(0か1)、
-    最も長く続く揺れの (開始時刻, 終了時刻, 周期)、その揺れの山と谷の (時刻, 音高) を返す。
+    揺れの (開始時刻, 終了時刻, 周期)、その揺れの山と谷の (時刻, 音高) を返す。
     揺れがなければ None を返す。
     """
     if len(values) < 5:
@@ -509,27 +513,28 @@ def find_oscillation(times, values):
     if len(extrema) <= 2 * VIBRATO_MIN_CYCLES:
         return None
     t_ext, y_ext = times[extrema], smooth[extrema]
+    halves, swings = np.diff(t_ext), np.abs(np.diff(y_ext))
     shortest = VIBRATO_MIN_PERIOD / 2 * (1 - VIBRATO_PERIOD_TOLERANCE)
     longest = VIBRATO_MAX_PERIOD / 2 * (1 + VIBRATO_PERIOD_TOLERANCE)
-    regular = (np.diff(t_ext) >= shortest) & (np.diff(t_ext) <= longest)
-    # 半周期が VIBRATO_MIN_CYCLES * 2 個以上続くところを探す
-    runs, first = [], None
-    for k, ok in enumerate(list(regular) + [False]):
-        if ok and first is None:
-            first = k
-        elif not ok and first is not None:
-            last = k
-            # 端の揺れだけが飛び抜けて大きいときは、ビブラートに含めない
-            swings = np.abs(np.diff(y_ext))
-            while last - first >= 2 and swings[first] \
-                    > VIBRATO_MAX_SWING_RATIO * np.median(swings[first:last]):
-                first += 1
-            while last - first >= 2 and swings[last - 1] \
-                    > VIBRATO_MAX_SWING_RATIO * np.median(swings[first:last]):
-                last -= 1
-            if last - first >= 2 * VIBRATO_MIN_CYCLES:
+    # UTAUのビブラートはノートの終わりまで続くので、ノートの終わりに近い揺れから順に調べる。
+    # 終わりの山(谷)から前へたどり、半周期と揺れの大きさがそろっている範囲をビブラートとする。
+    runs = []
+    for last in range(len(halves), 2 * VIBRATO_MIN_CYCLES - 1, -1):
+        first = last
+        while first > 0:
+            ref_half = np.median(halves[first - 1:last]) if first < last else halves[last - 1]
+            ref_swing = np.median(swings[first - 1:last]) if first < last else swings[last - 1]
+            if not shortest <= halves[first - 1] <= longest \
+                    or abs(halves[first - 1] - ref_half) > VIBRATO_PERIOD_TOLERANCE * ref_half \
+                    or swings[first - 1] > VIBRATO_MAX_SWING_RATIO * ref_swing:
+                break
+            first -= 1
+        if last - first >= 2 * VIBRATO_MIN_CYCLES:
+            period = 2 * (t_ext[last] - t_ext[first]) / (last - first)
+            # 揺れがノートの終わりよりずっと手前で止まるなら、ビブラートにはしない
+            if times[-1] - t_ext[last] <= VIBRATO_MAX_END_GAP * period:
                 runs.append((first, last))
-            first = None
+            break
     if not runs:
         return None
     oscillation, weight = np.zeros(len(values)), np.ones(len(values))
@@ -544,7 +549,7 @@ def find_oscillation(times, values):
         oscillation[inside] = (values - center)[inside]
         # 最初と最後の極値の外側は、揺れの中心がわからないので、合わせる対象にしない
         weight[(times >= t_run[0] - quarter) & (times <= t_run[-1] + quarter) & ~inside] = 0
-    first, last = max(runs, key=lambda run: t_ext[run[1]] - t_ext[run[0]])
+    first, last = runs[0]
     period = 2 * (t_ext[last] - t_ext[first]) / (last - first)
     return oscillation, weight, (float(t_ext[first]), float(t_ext[last]), float(period)), \
         (t_ext[first:last + 1], y_ext[first:last + 1])

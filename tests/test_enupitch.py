@@ -413,3 +413,18 @@ def test_mode_is_read_from_temp_dir(tmp_path):
     assert fb.read_mode(path_ust) == 'rule'
     with pytest.raises(ValueError):
         fb.check_mode('unknown')
+
+
+def test_vibrato_is_taken_from_end_of_note():
+    """ノートの終わり側の揺れだけをビブラートにし、手前の不規則な揺れは含めないこと"""
+    t = np.arange(0, 2005, 5.0)
+    tail = fb.utau_vibrato(t, 2000, [40, 150, 30, 10, 10, 0, 0])
+    # 前半に、周期のそろわない揺れを足す
+    head = np.where(t < 900, 3 * np.sin(2 * np.pi * t / 400) * np.sin(2 * np.pi * t / 90), 0)
+    for find in (fb.rule_vibrato, fb.fit_vibrato):
+        vbr = find(t, tail + head, 0, 2000)
+        assert vbr is not None and 30 <= vbr[0] <= 50 and abs(vbr[1] - 150) <= 10
+    # 揺れがノートの終わりよりずっと手前で止まるときは、ビブラートにしない
+    early = np.where(t < 1000, 3 * np.sin(2 * np.pi * t / 150), 0)
+    assert fb.rule_vibrato(t, early, 0, 2000) is None
+    assert fb.fit_vibrato(t, early, 0, 2000) is None
