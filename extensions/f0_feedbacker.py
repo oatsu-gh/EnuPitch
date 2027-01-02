@@ -10,6 +10,7 @@ ENUNUで合成したf0をUTAUのピッチ曲線としてフィードバックす
     1. 音高がほぼ一定にとどまる区間の両端
     2. その外にある山と谷 (折り返し点)
   これより細かい動きは捨てる。どこまで残すかは「表現の細かさ」で決まる。
+- ピッチ点の音高は、選んだ単位に丸める。
 """
 from argparse import ArgumentParser
 from os.path import dirname, isfile, join
@@ -18,7 +19,8 @@ import numpy as np
 import utaupy
 
 FRAME_PERIOD = 5  # ms
-# ピッチ点の音高(PBY)を丸める単位 [cent]。50 = 四分音
+# ピッチ点の音高(PBY)を丸める単位 [cent] の選択肢と初期値。50 = 四分音
+PBY_UNITS = (1, 5, 10, 25, 50, 100)
 PBY_UNIT_CENT = 50
 # ピッチ点どうしの最小間隔 [ms]
 MIN_INTERVAL = 15
@@ -29,6 +31,12 @@ SEAM_SEARCH_START = 0.2
 # f0がノートの高さを横切らないときに使う。
 # 継ぎ目をノートの終わりから1ms早めることを、音高が何[10cent]ずれるのと同等とみなすか
 EARLINESS_COST = 0.02
+# 継ぎ目を探すときの、とどまる区間の音高の幅 [10cent]。
+# ノートの高さからのずれがこれ以内のとどまる区間は、その終わりを継ぎ目の候補にする。
+SEAM_NEAR = 2.5
+# 休符の直前で音程が下がるのを直す範囲の上限 [ms] と、直す対象にする下がり幅の下限 [10cent]
+FALL_REPAIR_MS = 200
+FALL_REPAIR_MIN = 2.5
 # 前のノートとつなぐ最初の区間の最短の長さ [ms]
 # 編集で音程が変わると、その差は最初の区間だけにかかるので、短すぎると急に動いてしまう。
 MIN_TRANSITION_MS = 50
@@ -40,7 +48,7 @@ LEAD_MS = 50
 # (1 - この割合)より進んでいなければ j、どちらでもなければ S字とする。(直線は使わない)
 SHAPE_MIDDLE_RATIO = 0.6
 
-# 音高がほぼ一定にとどまる区間とみなす最短の長さ [ms]。前後の音高の動きの大きさで変える。
+# とどまる区間の最短の長さ [ms]。前後の音高の動きの大きさで変える。
 # 区間の直前・直後の STAY_MIN_MS の間に STAY_FAST_MOVE [10cent] 以上動いていれば STAY_MIN_MS、
 # 動きが小さいほど長くして、最長で STAY_MAX_MS とする。
 # (速い動きの途中で止まるのは短くても歌い回し。ゆるやかな動きの途中は、長くとどまらない限り区間にしない)
@@ -49,11 +57,14 @@ STAY_MAX_MS = 1000
 STAY_FAST_MOVE = 10.0
 
 # ---- 表現の細かさ ----
-# 歌い回しとして残す音高の動きの、最小の大きさ [cent]。これより小さい動きは捨てる。
-DETAIL_LEVELS = {'simple': 50, 'standard': 25, 'detailed': 15}
-DEFAULT_DETAIL = 'standard'
+# 歌い回しとして残す動きの最小の大きさ [cent]。
+# 前後との差がこれより小さい山と谷は捨て、音高の幅がこれ以内の区間を「とどまる区間」とみなす。
+# とどまる区間の高さがノートの高さからこれ以内なら、ノートの高さに合わせる。
+DETAIL_LEVELS = {'simple': 50, 'detailed': 25}
+DEFAULT_DETAIL = 'detailed'
 # 実行時の設定を書いたファイルの名前 (enupitch_launcher_with_flet.py が一時フォルダに作る)
-DETAIL_FILE = 'enupitch_pitch_detail.txt'
+# 中身は「表現の細かさ 丸める単位」(例: detailed 50)
+SETTINGS_FILE = 'enupitch_pitch_settings.txt'
 
 # ---- ビブラート ----
 # ビブラートとみなす揺れの周期 [ms]。64ms = 約16Hz, 250ms = 4Hz。UTAUで指定できるのは 64 から 512
@@ -112,9 +123,10 @@ def find_extrema(values) -> list:
             if delta[i] != delta[j]]
 
 
-def round_pitch(value) -> float:
-    """音高[10cent]を PBY_UNIT_CENT の倍数に丸める。"""
-    return round(float(value) * 10 / PBY_UNIT_CENT) * PBY_UNIT_CENT / 10
+def round_pitch(value, unit=None) -> float:
+    """音高[10cent]を unit [cent] の倍数に丸める。"""
+    unit = unit or PBY_UNIT_CENT
+    return round(float(value) * 10 / unit) * unit / 10
 
 
 def s_curve(x):
@@ -126,20 +138,25 @@ def find_seam_time(times, pitch, level, start, end) -> float:
     """ノートの曲線を次のノートの曲線に引き継ぐ時刻を返す。
 
     継ぎ目では、音高がノート本来の高さちょうどでなければならない。
-    そこで、f0がノートの高さを最後に横切る時刻を使う。元のf0を変形せずに済む。
-    横切らないときは、ノートの高さに最も近づく時刻(同じくらいなら終わりに近いほう)を使う。
+    そこで、f0がノートの高さを最後に横切る時刻か、
+    ノートの高さの近くにとどまる区間の終わりの、遅いほうを使う。元のf0をほとんど変形せずに済む。
+    どちらもないときは、ノートの高さに最も近づく時刻(同じくらいなら終わりに近いほう)を使う。
     """
     inside = np.flatnonzero(
         (times >= start + SEAM_SEARCH_START * (end - start)) & (times <= end))
     if len(inside) == 0:
         return (start + end) / 2
     t, gap = times[inside], pitch[inside] - level
+    candidates = []
     crossings = np.flatnonzero(gap[:-1] * gap[1:] <= 0)
     if len(crossings) > 0:
         i = int(crossings[-1])
-        if gap[i] == gap[i + 1]:
-            return float(t[i + 1])
-        return float(t[i] + (t[i + 1] - t[i]) * gap[i] / (gap[i] - gap[i + 1]))
+        candidates.append(float(t[i + 1]) if gap[i] == gap[i + 1] else float(
+            t[i] + (t[i + 1] - t[i]) * gap[i] / (gap[i] - gap[i + 1])))
+    candidates += [float(t[j]) for i, j in find_stays(t, gap, SEAM_NEAR)
+                   if abs(np.median(gap[i:j + 1])) <= SEAM_NEAR]
+    if candidates:
+        return max(candidates)
     return float(t[int(np.argmin(np.abs(gap) + (end - t) * EARLINESS_COST))])
 
 
@@ -164,14 +181,16 @@ def repair_pitch_fall(times, pitch, end, level):
     """休符の直前で音程が下がるのを直す。
 
     最後の極値からノートの高さより低いところまで下がり続けて終わるときは、
-    ノートの高さに向かうようにする。
+    ノートの高さに向かうようにする。直すのは終わりの FALL_REPAIR_MS までで、
+    下がり幅が小さいときは何もしない。(終わりの高さは、継ぎ目と同じ方法でノートの高さに合う)
     """
     last = int(np.searchsorted(times, end))
-    if pitch[last] >= level:
+    if level - pitch[last] < FALL_REPAIR_MIN:
         return
     extrema = find_extrema(pitch[:last + 1])
-    turn = extrema[-1] if extrema else 0
-    if pitch[turn] > pitch[last]:
+    turn = max(extrema[-1] if extrema else 0,
+               int(np.searchsorted(times, end - FALL_REPAIR_MS)))
+    if turn < last and pitch[turn] > pitch[last]:
         ratio = s_curve((times[turn:] - times[turn]) / (times[last] - times[turn]))
         pitch[turn:] = pitch[turn] + (level - pitch[turn]) * ratio
 
@@ -248,17 +267,26 @@ def vibrato_fade(tau, span, fade_in, fade_out):
     return fade
 
 
-def significant_extrema(values, min_swing) -> list:
-    """極値のうち、隣との音高差が min_swing 以上あるものだけを返す。"""
+def significant_extrema(values, min_swing, with_ends=False) -> list:
+    """極値のうち、隣との音高差が min_swing 以上あるものだけを返す。
+
+    with_ends: 両端の値も隣として比べる (両端そのものは返さない)
+    """
     extrema = find_extrema(values)
+    if with_ends:
+        extrema = [0] + extrema + [len(values) - 1]
     while len(extrema) >= 2:
         swings = np.abs(np.diff(values[extrema]))
         k = int(np.argmin(swings))
         if swings[k] >= min_swing:
             break
-        # 山と谷が交互に並ぶように、小さな山と谷を組で取り除く
-        del extrema[k:k + 2]
-    return extrema
+        # 山と谷が交互に並ぶように、小さな山と谷を組で取り除く (両端は残す)
+        first = k + 1 if with_ends and k == 0 else k
+        last = k + 1 if with_ends and k + 2 == len(extrema) else k + 2
+        if first >= last:
+            break
+        del extrema[first:last]
+    return extrema[1:-1] if with_ends else extrema
 
 
 def find_oscillation(times, values):
@@ -406,7 +434,8 @@ def note_level(note) -> float:
     return 10.0 * (note.notenum - 69)
 
 
-def write_phrase(notes, start, pitch, times, lead, previous_level=None, min_move=None):
+def write_phrase(notes, start, pitch, times, lead, previous_level=None, min_move=None,
+                 unit=None):
     """休符を挟まずに続くノートにピッチ点を登録する。
 
     UTAUは、前のノートのピッチに、次のノートのピッチ曲線を差分として足す。
@@ -420,7 +449,8 @@ def write_phrase(notes, start, pitch, times, lead, previous_level=None, min_move
     start: 最初のノートの開始時刻[ms]
     lead: 最初のノートの曲線を何ms手前から書き始めるか
     previous_level: 選択範囲の直前に歌詞のあるノートがあるとき、その高さ
-    min_move: 歌い回しとして残す音高の動きの、最小の大きさ[10cent]
+    min_move: 歌い回しとして残す動きの最小の大きさ[10cent]
+    unit: ピッチ点の音高を丸める単位[cent]
     """
     if min_move is None:
         min_move = DETAIL_LEVELS[DEFAULT_DETAIL] / 10
@@ -432,7 +462,7 @@ def write_phrase(notes, start, pitch, times, lead, previous_level=None, min_move
     curve = np.interp(np.maximum(grid, start), times, pitch)
 
     if previous_level is None:
-        first_anchor = [(float(grid[0]), round_pitch(curve[0]))]
+        first_anchor = [(float(grid[0]), round_pitch(curve[0], unit))]
     else:
         ratio = s_curve((grid - grid[0]) / (2 * lead))
         curve = previous_level + (curve - previous_level) * ratio
@@ -450,7 +480,7 @@ def write_phrase(notes, start, pitch, times, lead, previous_level=None, min_move
             target -= utau_vibrato(grid - t0, t1 - t0, vbr)
             target = vibrato_center(grid, target, t0, t1 - t0, vbr)
     points, shapes = place_points(
-        grid, target, borders, levels, first_anchor, previous_level is not None, min_move)
+        grid, target, borders, levels, first_anchor, previous_level is not None, min_move, unit)
 
     for i, note in enumerate(notes):
         # 前のノートとつながっているか
@@ -465,50 +495,47 @@ def write_phrase(notes, start, pitch, times, lead, previous_level=None, min_move
         write_vibrato(note, vibratos[i])
 
 
-def find_stays(times, pitch, min_move) -> list:
+def find_stays(times, pitch, width) -> list:
     """音高がほぼ一定にとどまる区間 (最初のインデックス, 最後のインデックス) のリストを返す。
 
-    音高の幅が min_move に収まる区間のうち、最も長いものから順に取り出す。
-    min_move 以上の山や谷は、とどまる区間に含まれない。
+    音高の幅が width に収まる区間のうち、最も長いものから順に取り出す。
     区間の端は、音高が区間の中央値の近くにあるところまで縮める。
+    必要な長さは、区間の前後の動きが小さいほど長くする。
     """
     step = max(1, int(round(STAY_MIN_MS / FRAME_PERIOD)))
-
-    def min_length(i, j):
-        # 区間 i..j の直前・直後の動きが小さいほど、長くとどまることを求める
-        # (行って戻る動きも数えるように、2点の差ではなく幅で測る)
-        before = np.ptp(pitch[max(i - step, 0):i + 1])
-        after = np.ptp(pitch[j:j + step + 1])
-        move = max(before, after, 1e-9)
-        return float(np.clip(STAY_MIN_MS * STAY_FAST_MOVE / move, STAY_MIN_MS, STAY_MAX_MS))
-
-    def search(first, last):
+    stays, ranges = [], [(0, len(pitch) - 1)]
+    while ranges:
+        first, last = ranges.pop()
         # first から last の範囲で最も長い区間を探す
         best, i = None, first
         for j in range(first, last + 1):
-            while np.ptp(pitch[i:j + 1]) > min_move:
+            while np.ptp(pitch[i:j + 1]) > width:
                 i += 1
             if best is None or j - i > best[1] - best[0]:
                 best = (i, j)
         if best is None or times[best[1]] - times[best[0]] < STAY_MIN_MS:
-            return []
+            continue
         i, j = best
+        ranges += [(first, i - 1), (j + 1, last)]
         near = np.flatnonzero(
-            np.abs(pitch[i:j + 1] - np.median(pitch[i:j + 1])) <= min_move / 2)
-        start, end = int(i + near[0]), int(i + near[-1])
-        stay = [(start, end)] if times[end] - times[start] >= min_length(start, end) else []
-        return search(first, i - 1) + stay + search(j + 1, last)
+            np.abs(pitch[i:j + 1] - np.median(pitch[i:j + 1])) <= width / 2)
+        i, j = int(i + near[0]), int(i + near[-1])
+        # 前後の動き (行って戻る動きも数えるように、2点の差ではなく幅で測る)
+        move = max(np.ptp(pitch[max(i - step, 0):i + 1]), np.ptp(pitch[j:j + step + 1]), 1e-9)
+        if times[j] - times[i] >= np.clip(
+                STAY_MIN_MS * STAY_FAST_MOVE / move, STAY_MIN_MS, STAY_MAX_MS):
+            stays.append((i, j))
+    return sorted(stays)
 
-    return search(0, len(pitch) - 1)
 
-
-def place_points(grid, curve, borders, levels, first_anchor, joined, min_move):
+def place_points(grid, curve, borders, levels, first_anchor, joined, min_move, unit=None):
     """歌い回しを表すピッチ点を選ぶ。
 
     置くのは、音高がとどまる区間の両端と、その外にある山と谷(折り返し点)だけ。
     ノートごとの、点 (時刻, 音高) のリストと、点の間の曲線の形状のリストを返す。
     joined: 最初のノートが、その前のノートとつながっているか
-    min_move: これより小さい音高の動き[10cent]は捨てる
+    min_move: 残す動きの最小の大きさ[10cent]
+    unit: 点の音高を丸める単位[cent]
     """
     # ノートの曲線どうしの継ぎ目。必ずノート本来の高さを通るようにする。
     anchors = first_anchor + [
@@ -521,26 +548,27 @@ def place_points(grid, curve, borders, levels, first_anchor, joined, min_move):
     staying = np.zeros(len(grid), dtype=bool)
     for i, j in stays:
         staying[i:j + 1] = True
-    turns = [(float(grid[i]), round_pitch(curve[i]))
-             for i in significant_extrema(curve, min_move) if not staying[i]]
+    turns = [(float(grid[i]), round_pitch(curve[i], unit))
+             for i in significant_extrema(curve, min_move, with_ends=True) if not staying[i]]
 
     all_points, all_shapes = [], []
     for k, level in enumerate(levels):
         (t_first, y_first), (t_last, _) = anchors[k], anchors[k + 1]
         # 前のノートとつなぐ最初の区間は、短くしすぎない
         earliest = t_first + (MIN_TRANSITION_MS if joined or k > 0 else MIN_INTERVAL)
-        candidates = []
+        # 山と谷を優先する。継ぎ目のすぐあとにあるものは、捨てずに後ろへずらす
+        # (ずらす余地がない短いノートでは、そのままにする)
+        candidates = [(max(t, earliest) if earliest <= t_last - MIN_INTERVAL else t, y)
+                      for t, y in turns if t > t_first]
         for i, j in stays:
             # とどまる高さは、ノートの高さ(か前のノートの高さ)に近ければ、それに合わせる
             height = float(np.median(curve[i:j + 1]))
             height = min((level, y_first), key=lambda y: abs(y - height)) \
                 if min(abs(level - height), abs(y_first - height)) <= min_move \
-                else round_pitch(height)
+                else round_pitch(height, unit)
             t_start, t_end = max(float(grid[i]), earliest), min(float(grid[j]), t_last)
             if t_end - t_start >= MIN_INTERVAL:
                 candidates += [(t_start, height), (t_end, height)]
-        # 山と谷は、継ぎ目のすぐあとにあっても残す
-        candidates += [p for p in turns if p[0] >= t_first + MIN_INTERVAL]
         points = select_points(anchors[k], anchors[k + 1], candidates)
         all_points.append(points)
         all_shapes.append([rule_shape(curve, grid, p0, p1)
@@ -548,20 +576,27 @@ def place_points(grid, curve, borders, levels, first_anchor, joined, min_move):
     return all_points, all_shapes
 
 
-def read_detail(path_ust) -> str:
-    """実行時に選ばれた表現の細かさを、一時フォルダの設定ファイルから読む。"""
-    path = join(dirname(path_ust), DETAIL_FILE) if path_ust else ''
+def read_settings(path_ust) -> tuple:
+    """実行時に選ばれた (表現の細かさ, 丸める単位) を、一時フォルダの設定ファイルから読む。"""
+    path = join(dirname(path_ust), SETTINGS_FILE) if path_ust else ''
     if not isfile(path):
-        return DEFAULT_DETAIL
+        return DEFAULT_DETAIL, PBY_UNIT_CENT
     with open(path, encoding='utf-8') as f:
-        return f.read().strip().lower()
+        detail, unit = f.read().split()
+    return detail.lower(), int(unit)
 
 
-def write_pitch(ust, pitch, times, detail=None):
-    """曲全体のピッチ点を登録する。detail: 表現の細かさ (DETAIL_LEVELS のキー)"""
-    detail = detail or DEFAULT_DETAIL
+def write_pitch(ust, pitch, times, detail=None, unit=None):
+    """曲全体のピッチ点を登録する。
+
+    detail: 表現の細かさ (DETAIL_LEVELS のキー)
+    unit: ピッチ点の音高を丸める単位[cent] (PBY_UNITS のどれか)
+    """
+    detail, unit = detail or DEFAULT_DETAIL, unit or PBY_UNIT_CENT
     if detail not in DETAIL_LEVELS:
         raise ValueError(f'表現の細かさは {tuple(DETAIL_LEVELS)} のどれかで指定してください。({detail})')
+    if unit not in PBY_UNITS:
+        raise ValueError(f'丸める単位は {PBY_UNITS} のどれかで指定してください。({unit})')
     min_move = DETAIL_LEVELS[detail] / 10
     notes = ust.notes
     borders = np.cumsum([0.0] + [note.length_ms for note in notes])
@@ -581,34 +616,38 @@ def write_pitch(ust, pitch, times, detail=None):
             lead = max(1, min(LEAD_MS, int(previous.length_ms / 2)))
             if not is_rest(previous):
                 previous_level = note_level(previous)
-        write_phrase(notes[i:end], borders[i], pitch, times, lead, previous_level, min_move)
+        write_phrase(notes[i:end], borders[i], pitch, times, lead, previous_level, min_move, unit)
         i = end
 
 
-def main(path_f0, path_plugin, detail=None):
+def main(path_f0, path_plugin, detail=None, unit=None):
     """f0をUTAUのピッチに変換して、プラグイン用一時ファイルを上書きする。
 
-    detail: 表現の細かさ。'simple', 'standard', 'detailed' のどれか
+    detail: 表現の細かさ。'simple', 'detailed' のどちらか
+    unit: ピッチ点の音高を丸める単位[cent]
     """
     ust = utaupy.utauplugin.load(path_plugin)
     pitch, times = load_f0(path_f0)
-    detail = detail or DEFAULT_DETAIL
-    print(f'各ノートにピッチ点を登録します。(detail: {detail})')
-    write_pitch(ust, pitch, times, detail)
+    detail, unit = detail or DEFAULT_DETAIL, unit or PBY_UNIT_CENT
+    print(f'各ノートにピッチ点を登録します。(detail: {detail}, round: {unit} cent)')
+    write_pitch(ust, pitch, times, detail, unit)
     print('TMPファイルを上書きします。')
     ust.write(path_plugin)
     print('完了しました。')
 
 
 if __name__ == '__main__':
-    print('f0_feedbacker.py (2027-01-01) ---------------------------')
+    print('f0_feedbacker.py (2027-01-02) ---------------------------')
     parser = ArgumentParser()
     parser.add_argument('--f0', help='f0.csvのパス')
     parser.add_argument('--feedback', help='UTAUにフィードバックするために上書きするtmpファイル')
     parser.add_argument('--ust', help='一時フォルダにあるUSTファイルのパス')
     parser.add_argument('--detail', choices=tuple(DETAIL_LEVELS),
                         help='表現の細かさ (指定しなければ画面で選んだもの)')
+    parser.add_argument('--round', type=int, choices=PBY_UNITS,
+                        help='ピッチ点の音高を丸める単位[cent] (指定しなければ画面で選んだもの)')
     # 使わない引数は無視
     args, _ = parser.parse_known_args()
     # 実行引数を渡して処理
-    main(args.f0, args.feedback, args.detail or read_detail(args.ust))
+    selected = read_settings(args.ust)
+    main(args.f0, args.feedback, args.detail or selected[0], args.round or selected[1])

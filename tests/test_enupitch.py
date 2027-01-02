@@ -344,13 +344,13 @@ def test_vibrato_is_taken_from_end_of_note():
     assert fb.rule_vibrato(t, early, 0, 2000) is None
 
 
-def write_single_note(tmp_path, wave, detail='standard', length=1920):
+def write_single_note(tmp_path, wave, detail='detailed', length=1920, unit=None):
     """休符にはさまれた1ノート(2000ms)に wave(t)[10cent] の音高を書き戻して、ノートを返す。"""
     path = make_plugin(tmp_path / 'g.tmp', [('R', 480, 60), ('あ', length, 60), ('R', 480, 60)])
     t = np.arange(0, 3005, 5.0)
     pitch = fb.note_level(utaupy.utauplugin.load(path).notes[1]) + wave(t - 500)
     ust = utaupy.utauplugin.load(path)
-    fb.write_pitch(ust, pitch, t, detail)
+    fb.write_pitch(ust, pitch, t, detail, unit)
     return ust.notes[1]
 
 
@@ -399,12 +399,45 @@ def test_detail_controls_how_small_moves_are_kept(tmp_path):
         write_single_note(tmp_path, wave, 'unknown')
 
 
-def test_detail_is_read_from_temp_dir(tmp_path):
-    """画面で選んだ表現の細かさを、一時フォルダのファイルから読むこと"""
+def test_settings_are_read_from_temp_dir(tmp_path):
+    """画面で選んだ表現の細かさと丸める単位を、一時フォルダのファイルから読むこと"""
     path_ust = str(tmp_path / 'temp.ust')
-    assert fb.read_detail(path_ust) == fb.DEFAULT_DETAIL
-    (tmp_path / fb.DETAIL_FILE).write_text('simple', encoding='utf-8')
-    assert fb.read_detail(path_ust) == 'simple'
+    assert fb.read_settings(path_ust) == (fb.DEFAULT_DETAIL, fb.PBY_UNIT_CENT)
+    (tmp_path / fb.SETTINGS_FILE).write_text('simple 10', encoding='utf-8')
+    assert fb.read_settings(path_ust) == ('simple', 10)
+
+
+@pytest.mark.parametrize('unit', fb.PBY_UNITS)
+def test_heights_are_rounded_to_selected_unit(tmp_path, unit):
+    """ピッチ点の高さが、選んだ単位の倍数になること"""
+    note = write_single_note(tmp_path, lambda t: -13.7 * (1 - fb.s_curve(t / 150))
+                             + 6.3 * np.exp(-((t - 900) / 60) ** 2), unit=unit)
+    heights = [note.pbs[1]] + list(note.pby)
+    assert all(abs(y * 10 / unit - round(y * 10 / unit)) < 1e-6 for y in heights)
+    assert any(y != 0 for y in heights) or unit == 100
+    with pytest.raises(ValueError):
+        write_single_note(tmp_path, lambda t: 0 * t, unit=3)
+
+
+def test_seam_stays_late_when_pitch_settles_near_note_level():
+    """ノートの高さの近くで安定しているときは、継ぎ目をノートの終わり近くにすること"""
+    t = np.arange(0, 1005, 5.0)
+    pitch = np.where(t < 300, -3 + 0.02 * t, 0.5)   # 150msで横切り、その後 +5cent で安定
+    assert fb.find_seam_time(t, pitch, 0.0, 0.0, 1000.0) >= 950
+
+
+def test_pitch_fall_repair_is_limited():
+    """休符の前の下がりを直すのは終わりの近くだけで、小さな下がりは直さないこと"""
+    t = np.arange(0, 1005, 5.0)
+    pitch = 20 - 20.5 * fb.s_curve(t / 800)            # ゆっくり下がって 5cent 低く終わる
+    fixed = pitch.copy()
+    fb.repair_pitch_fall(t, fixed, 1000.0, 0.0)
+    assert np.array_equal(fixed, pitch)
+    fall = -30 * fb.s_curve((t - 700) / 300)           # 終わりに向かって大きく下がる
+    fixed = fall.copy()
+    fb.repair_pitch_fall(t, fixed, 1000.0, 0.0)
+    assert np.array_equal(fixed[t < 800], fall[t < 800]) and abs(fixed[-1]) < 1e-6
+
 
 
 def test_stay_must_be_longer_when_pitch_moves_slowly():
@@ -422,7 +455,7 @@ def test_turn_right_after_seam_is_kept(tmp_path):
     t = np.arange(0, 1505, 5.0)
     ust = utaupy.utauplugin.load(path)
     pitch = fb.note_level(ust.notes[0]) - 10 * np.exp(-((t - 540) / 25) ** 2)
-    fb.write_pitch(ust, pitch, t, 'standard')
+    fb.write_pitch(ust, pitch, t, 'detailed')
     assert min(ust.notes[1].pby) == -10
 
 

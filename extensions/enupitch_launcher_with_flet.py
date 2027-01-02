@@ -77,13 +77,14 @@ LOUDNESS_DICT = {
     'Soft': '0003'
 }
 
-# 表現の細かさ。値は f0_feedbacker.py の DETAIL_LEVELS、ファイル名は DETAIL_FILE と合わせる。
+# ピッチの表現の細かさと、ピッチ点の音高を丸める単位[cent]。
+# 値は f0_feedbacker.py の DETAIL_LEVELS と PBY_UNITS、ファイル名は SETTINGS_FILE と合わせる。
 PITCH_DETAIL_DICT = {
     'Simple': 'simple',
-    'Standard': 'standard',
     'Detailed': 'detailed',
 }
-PITCH_DETAIL_FILE = 'enupitch_pitch_detail.txt'
+PITCH_ROUND_UNITS = ['1', '5', '10', '25', '50', '100']
+PITCH_SETTINGS_FILE = 'enupitch_pitch_settings.txt'
 
 STYLE_DICT = {
     'Standard': 'standard3',
@@ -95,8 +96,8 @@ STYLE_DICT = {
 
 
 def edit_ust_flags(loudness: str, style: str, style_shift_amount: str,
-                   pitch_detail: str = 'Standard'):
-    """USTファイルのフラグに追記し、ピッチの表現の細かさを一時フォルダに書き出す
+                   pitch_detail: str = 'Detailed', pitch_round: str = '50'):
+    """USTファイルのフラグに追記し、ピッチの表現の細かさと丸める単位を一時フォルダに書き出す
     """
     parser = ArgumentParser()
     parser.add_argument('--ust', help='選択部分のノートのUSTファイルのパス')
@@ -115,6 +116,7 @@ def edit_ust_flags(loudness: str, style: str, style_shift_amount: str,
     print('Seledted style     :', style)
     print('Generated flag     :', flags)
     print('Pitch detail       :', pitch_detail)
+    print('Pitch round [cent] :', pitch_round)
 
     # USTを読み込み
     ust = utaupy.ust.load(path_ust)
@@ -124,9 +126,9 @@ def edit_ust_flags(loudness: str, style: str, style_shift_amount: str,
         # USTファイルを上書き
     ust.write(path_ust)
 
-    # 表現の細かさは、あとで f0_feedbacker.py が読む
-    with open(join(dirname(path_ust), PITCH_DETAIL_FILE), 'w', encoding='utf-8') as f:
-        f.write(PITCH_DETAIL_DICT[pitch_detail])
+    # ピッチの設定は、あとで f0_feedbacker.py が読む
+    with open(join(dirname(path_ust), PITCH_SETTINGS_FILE), 'w', encoding='utf-8') as f:
+        f.write(f'{PITCH_DETAIL_DICT[pitch_detail]} {pitch_round}')
 
 
 def flet_ui(page: ft.Page):
@@ -140,7 +142,8 @@ def flet_ui(page: ft.Page):
         edit_ust_flags(loudness=loudness.value,
                        style=style.value,
                        style_shift_amount=style_shift_amounts[style_shift_selector.selected_index],
-                       pitch_detail=pitch_detail.value)
+                       pitch_detail=pitch_detail.value,
+                       pitch_round=pitch_round.value)
         page.window.close()
 
     page.window.center()
@@ -148,7 +151,7 @@ def flet_ui(page: ft.Page):
     page.vertical_alignment = ft.MainAxisAlignment.START
     page.horizontal_alignment = ft.MainAxisAlignment.CENTER
     page.window.width = 640
-    page.window.height = 660
+    page.window.height = 790
     page.window.minimizable = True  # 最小化ボタン
     page.window.maximizable = False  # 最大化ボタン
     page.window.resizable = True  # ウィンドウサイズ変更可否
@@ -197,14 +200,21 @@ def flet_ui(page: ft.Page):
             [
                 ft.Radio(value="Simple", label="Simple (少なめ)",
                          active_color=ft.colors.GREEN),
-                ft.Radio(value="Standard", label="Standard (標準)",
-                         active_color=ft.colors.BLUE),
                 ft.Radio(value="Detailed", label="Detailed (細かめ)",
-                         active_color=ft.colors.PURPLE),
+                         active_color=ft.colors.BLUE),
             ],
             alignment=ft.MainAxisAlignment.START,
         ),
-        value='Standard',
+        value='Detailed',
+    )
+    # ピッチ点の音高を丸める単位の選択用 ラジオボックス
+    pitch_round = ft.RadioGroup(
+        content=ft.Row(
+            [ft.Radio(value=unit, label=unit, active_color=ft.colors.BLUE)
+             for unit in PITCH_ROUND_UNITS],
+            alignment=ft.MainAxisAlignment.START,
+        ),
+        value='50',
     )
 
     # 選択肢に表示する順に並べたスタイルシフトの量
@@ -280,7 +290,16 @@ def flet_ui(page: ft.Page):
                         padding=10
                     )
                 ),
-                ft.Text('\n5. Run EnuPitch (実行)'),
+                ft.Text('\n5. Round pitch to [cent] (ピッチ点の音高を丸める単位)'),
+                ft.Card(
+                    ft.Container(
+                        pitch_round,
+                        width=600,
+                        height=60,
+                        padding=10
+                    )
+                ),
+                ft.Text('\n6. Run EnuPitch (実行)'),
                 launch_button
             ]),
             width=640,
