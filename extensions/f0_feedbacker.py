@@ -551,8 +551,15 @@ def find_oscillation(times, values):
         weight[(times >= t_run[0] - quarter) & (times <= t_run[-1] + quarter) & ~inside] = 0
     first, last = runs[0]
     period = 2 * (t_ext[last] - t_ext[first]) / (last - first)
-    return oscillation, weight, (float(t_ext[first]), float(t_ext[last]), float(period)), \
-        (t_ext[first:last + 1], y_ext[first:last + 1])
+    # 揺れが安定するまでの、周期や大きさがそろわない部分。ここにも同じビブラートをかける。
+    onset = first
+    ref_swing = np.median(swings[first:last])
+    while onset > 0 and shortest <= halves[onset - 1] <= longest \
+            and swings[onset - 1] <= VIBRATO_MAX_SWING_RATIO * ref_swing:
+        onset -= 1
+    return oscillation, weight, (float(t_ext[onset]), float(t_ext[last]), float(period)), \
+        (t_ext[first:last + 1], y_ext[first:last + 1]), \
+        (t_ext[onset:last + 1], y_ext[onset:last + 1])
 
 
 def fit_vibrato(times, values, start, end):
@@ -566,7 +573,8 @@ def fit_vibrato(times, values, start, end):
         if length >= VIBRATO_MIN_CYCLES * VIBRATO_MIN_PERIOD else None
     if found is None:
         return None
-    oscillation, weight, (t_first, _, period), _ = found
+    oscillation, weight, (t_onset, _, period), (t_stable, _), _ = found
+    t_first = float(t_stable[0])
     t_note = times - start
     energy = float(np.sum(oscillation ** 2))
 
@@ -631,7 +639,26 @@ def fit_vibrato(times, values, start, end):
     if float(np.sum(residual ** 2)) > VIBRATO_MAX_RESIDUAL * energy:
         return None
     # VBRの「高さ」は常に0にする。(UTAUの編集画面では負の値の符号が表示されず、紛らわしいため)
-    return vbr
+    return extend_vibrato(vbr, length, end - t_onset)
+
+
+def extend_vibrato(vbr, length, span_wanted):
+    """ビブラートの始まりを、揺れが安定する前の部分まで早める。
+
+    安定した部分の波形(周期・位相・深さ、深くなりきる時刻、浅くなり始める時刻)は変えない。
+    span_wanted: 揺れ始めからノートの終わりまでの長さ[ms]
+    """
+    ratio, period, depth, fade_in, fade_out, phase, height = vbr[:7]
+    span = length * ratio / 100
+    new_ratio = min(100, max(ratio, round(100 * (span_wanted + period / 4) / length)))
+    new_span = length * new_ratio / 100
+    extension = new_span - span
+    if extension <= 0:
+        return vbr
+    new_out = max(1, round(fade_out * span / new_span))
+    new_in = min(round(100 * (span * fade_in / 100 + extension) / new_span), 100 - new_out)
+    return [new_ratio, period, depth, new_in, new_out,
+            round(phase + 100 * extension / period), height]
 
 
 def rule_vibrato(times, values, start, end):
@@ -648,11 +675,13 @@ def rule_vibrato(times, values, start, end):
         if length >= VIBRATO_MIN_CYCLES * VIBRATO_MIN_PERIOD else None
     if found is None:
         return None
-    _, _, (t_first, _, period), (t_ext, y_ext) = found
+    _, _, (t_onset, _, period), (t_stable, y_stable), (t_ext, y_ext) = found
     period = min(max(round(period), VIBRATO_MIN_PERIOD), VIBRATO_MAX_PERIOD)
+    # 周期・深さ・位相は、揺れが安定した部分から決める。
+    # 揺れ始めてから安定するまでの部分にも、同じビブラートをかける。
+    depth = round(float(np.percentile(np.abs(np.diff(y_stable)) / 2, 75)) * 10)
     swings = np.abs(np.diff(y_ext)) / 2
-    depth = round(float(np.percentile(swings, 75)) * 10)
-    begin = max(start, t_first - period / 4)
+    begin = max(start, t_onset - period / 4)
     span = end - begin
     ratio = min(100, max(1, round(100 * span / length)))
     span = length * ratio / 100
@@ -668,8 +697,8 @@ def rule_vibrato(times, values, start, end):
     fade_in = min(max(round(100 * (t_full_start - begin) / span), shortest), 100 - shortest)
     fade_out = min(max(round(100 * (end - t_full_end) / span), shortest), 100 - fade_in)
     # 山は sin の位相が 1/4、谷は 3/4 のところにくる
-    first = 0.25 if y_ext[0] > y_ext[1] else 0.75
-    turns = (t_ext - begin) / period - first - np.arange(len(t_ext)) / 2
+    first = 0.25 if y_stable[0] > y_stable[1] else 0.75
+    turns = (t_stable - begin) / period - first - np.arange(len(t_stable)) / 2
     # 位相は周期的なので、平均する前に最初の値の近くにそろえる
     turns = turns[0] + (turns - turns[0] + 0.5) % 1 - 0.5
     phase = round(float(np.mean(turns)) * 100)
@@ -700,6 +729,24 @@ def write_vibrato(note, vbr):
         note['VBR'] = ','.join(str(x) for x in values + [0])
     elif note.get('VBR'):
         note['VBR'] = NO_VIBRATO
+
+
+def vibrato_center(grid, curve, start, length, vbr):
+    """ビブラートのかかる範囲の音高を、揺れの中心をなぞるなめらかな曲線に置きかえる。
+
+    curve: ビブラートを差し引いたあとの音高
+    ピッチ点は歌い回し(音高の大きな流れ)を表すために使い、
+    ビブラートに乗らない細かい揺れまでは追いかけない。
+    ビブラートが浅い「入」と「出」の部分では、なめらかにする度合いを弱める。
+    """
+    ratio, period, _, fade_in, fade_out = vbr[:5]
+    span = length * ratio / 100
+    width = max(3, int(round(2 * period / FRAME_PERIOD)) | 1)
+    window = np.hanning(width + 2)[1:-1]
+    smooth = np.convolve(np.pad(curve, width // 2, mode='edge'),
+                         window / window.sum(), mode='valid')
+    amount = vibrato_fade(grid - start - (length - span), span, fade_in, fade_out)
+    return curve + amount * (smooth - curve)
 
 
 def note_level(note) -> float:
@@ -752,8 +799,12 @@ def write_phrase(notes, start, pitch, times, lead, previous_level=None, mode=Non
         for vbr, t0, length in zip(vibratos, borders[:-1], lengths):
             if vbr is not None:
                 wave += utau_vibrato(grid - t0, length, vbr)
+        target = curve - wave
+        for vbr, t0, length in zip(vibratos, borders[:-1], lengths):
+            if vbr is not None:
+                target = vibrato_center(grid, target, t0, length, vbr)
         points, shapes = place_points(
-            grid, curve - wave, borders, levels, first_anchor, previous_level is not None, fit)
+            grid, target, borders, levels, first_anchor, previous_level is not None, fit)
         error = draw_points(grid, points, shapes) + wave - curve
         # 極端に短いノートには、f0のフレームが1つも入らないことがある
         errors = [float(np.mean(np.append(error[(grid >= t0) & (grid <= t1)], 0) ** 2))

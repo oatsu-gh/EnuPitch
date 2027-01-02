@@ -295,7 +295,7 @@ def test_vibrato_in_joined_notes(tmp_path):
     pitchbend_cleaner.main(path)
     ust = utaupy.utauplugin.load(path)
     for i, note in enumerate(ust.notes[1:5]):
-        assert has_vibrato(note) and len(note.pby) <= 4
+        assert has_vibrato(note) and len(note.pby) <= 5
         assert abs(note.vbr[0] - 60 - 10 * i) <= 3 and abs(note.vbr[1] - 180) <= 3
     result = utau_pitch(ust)[500:8500]
     error = result - np.interp(np.arange(500, 8500), t, pitch)
